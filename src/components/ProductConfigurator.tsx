@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { Lang, Product, ProductVariant } from '../types/store';
 import { CATEGORY_LABELS, T, formatUSD } from '../lib/i18n';
+import { apiUrl, parseJsonSafe } from '../lib/api';
 
 interface ProductConfiguratorProps {
   slug: string;
@@ -45,13 +46,12 @@ export function ProductConfigurator({
     let active = true;
     setLoading(true);
     setError(null);
-    fetch(`/api/products/${encodeURIComponent(slug)}`)
+    fetch(apiUrl(`/api/products/${encodeURIComponent(slug)}`))
       .then(async (res) => {
-        const data = (await res.json()) as {
+        const data = await parseJsonSafe<{
           product?: Product;
           compatibleProducts?: Product[];
-          error?: string;
-        };
+        }>(res);
         if (!res.ok || !data.product) throw new Error(data.error || 'Product not found');
         if (!active) return;
         setProduct(data.product);

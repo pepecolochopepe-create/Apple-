@@ -1,19 +1,43 @@
 import { useEffect, useState } from 'react';
-import { Heart, LogIn, LogOut, MapPin, MessageSquare, Package, Plus, ShieldCheck, Trash2, User } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Heart,
+  LogIn,
+  LogOut,
+  MapPin,
+  MessageSquare,
+  Package,
+  Plus,
+  RefreshCw,
+  Trash2,
+  User,
+} from 'lucide-react';
 import type { Address, DbUser, Lang, OrderRecord, Product } from '../types/store';
 import { T, formatUSD } from '../lib/i18n';
-import { authFetch, logOut, signInWithGoogle } from '../lib/firebase';
+import { copyTextToClipboard, parseJsonSafe } from '../lib/api';
+import {
+  auth,
+  authFetch,
+  formatFirebaseAuthError,
+  isRunningInIframe,
+  logOut,
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+} from '../lib/firebase';
 
 interface AccountViewProps {
   lang: Lang;
   dbUser: DbUser | null;
-  hasAdminOwner: boolean;
+  authSyncing?: boolean;
+  authError?: string | null;
   products: Product[];
   favoriteIds: number[];
   onToggleFavorite: (productId: number) => void;
   onSelectProduct: (slug: string) => void;
-  onOpenAdmin: () => void;
   onProfileUpdated: () => void;
+  onClearAuthError?: () => void;
 }
 
 function getOrderStatusInfo(status: string, lang: Lang): { label: string; colorClass: string } {
@@ -64,19 +88,27 @@ function getOrderStatusInfo(status: string, lang: Lang): { label: string; colorC
 export function AccountView({
   lang,
   dbUser,
-  hasAdminOwner,
+  authSyncing = false,
+  authError = null,
   products,
   favoriteIds,
   onToggleFavorite,
   onSelectProduct,
-  onOpenAdmin,
   onProfileUpdated,
+  onClearAuthError,
 }: AccountViewProps) {
   const [tab, setTab] = useState<'orders' | 'addresses' | 'favorites' | 'profile'>('orders');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [addresses, setAddresses] = useState<Address[]>([]);
   const [displayName, setDisplayName] = useState(dbUser?.displayName || '');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [localAuthErr, setLocalAuthErr] = useState<{
+    message: string;
+    unauthorizedDomain?: string;
+  } | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
+  const inIframe = isRunningInIframe();
 
   // New address state
   const [label, setLabel] = useState('Casa');
@@ -92,13 +124,13 @@ export function AccountView({
   const loadAccountData = () => {
     if (!dbUser) return;
     authFetch('/api/account/orders')
-      .then((r) => (r.ok ? r.json() : { orders: [] }))
-      .then((d: { orders?: OrderRecord[] }) => setOrders(d.orders ?? []))
+      .then(async (r) => (r.ok ? parseJsonSafe<{ orders?: OrderRecord[] }>(r) : { orders: [] }))
+      .then((d) => setOrders(d.orders ?? []))
       .catch(() => {});
 
     authFetch('/api/account/addresses')
-      .then((r) => (r.ok ? r.json() : { addresses: [] }))
-      .then((d: { addresses?: Address[] }) => setAddresses(d.addresses ?? []))
+      .then(async (r) => (r.ok ? parseJsonSafe<{ addresses?: Address[] }>(r) : { addresses: [] }))
+      .then((d) => setAddresses(d.addresses ?? []))
       .catch(() => {});
   };
 
@@ -110,9 +142,44 @@ export function AccountView({
     }
   }, [dbUser]);
 
+  const handlePopupLogin = async () => {
+    setSigningIn(true);
+    setLocalAuthErr(null);
+    onClearAuthError?.();
+    try {
+      await signInWithGoogle();
+    } catch (err: unknown) {
+      const formatted = formatFirebaseAuthError(err, lang);
+      setLocalAuthErr({
+        message: formatted.message,
+        unauthorizedDomain: formatted.unauthorizedDomain,
+      });
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleRedirectLogin = async () => {
+    setSigningIn(true);
+    setLocalAuthErr(null);
+    onClearAuthError?.();
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err: unknown) {
+      const formatted = formatFirebaseAuthError(err, lang);
+      setLocalAuthErr({
+        message: formatted.message,
+        unauthorizedDomain: formatted.unauthorizedDomain,
+      });
+      setSigningIn(false);
+    }
+  };
+
   if (!dbUser) {
+    const activeErrMsg = localAuthErr?.message || authError;
+    const unauthorizedHost = localAuthErr?.unauthorizedDomain;
     return (
-      <div className="max-w-xl mx-auto px-4 sm:px-6 py-20">
+      <div className="max-w-xl mx-auto px-4 sm:px-6 py-16">
         <div className="liquid-glass rounded-3xl p-8 sm:p-10 text-center space-y-5">
           <div className="w-12 h-12 rounded-2xl bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 flex items-center justify-center mx-auto">
             <User className="w-6 h-6" />
@@ -125,14 +192,89 @@ export function AccountView({
               ? 'Inicia sesión para consultar tu historial de pedidos por Discord, seguimiento de envíos, direcciones en Florida y lista de favoritos.'
               : 'Sign in to access your Discord order history, shipment tracking, delivery addresses, and saved favorites.'}
           </p>
-          <button
-            type="button"
-            onClick={() => signInWithGoogle()}
-            className="liquid-pill-btn inline-flex items-center gap-2 px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold cursor-pointer"
-          >
-            <LogIn className="w-4 h-4" />
-            <span>{t.signInGoogle}</span>
-          </button>
+
+          {activeErrMsg && (
+            <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-left text-xs text-rose-700 dark:text-rose-300 space-y-2">
+              <p>{activeErrMsg}</p>
+              {unauthorizedHost && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(unauthorizedHost);
+                    if (ok) {
+                      setCopiedDomain(true);
+                      setTimeout(() => setCopiedDomain(false), 2000);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+                >
+                  {copiedDomain ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>
+                    {copiedDomain
+                      ? lang === 'es'
+                        ? 'Dominio copiado'
+                        : 'Domain copied'
+                      : `${lang === 'es' ? 'Copiar dominio' : 'Copy domain'}: ${unauthorizedHost}`}
+                  </span>
+                </button>
+              )}
+              {auth.currentUser && (
+                <button
+                  type="button"
+                  onClick={onProfileUpdated}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{lang === 'es' ? 'Reintentar conexión' : 'Retry connection'}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-col items-center gap-2.5">
+            <button
+              type="button"
+              disabled={signingIn || authSyncing}
+              onClick={handlePopupLogin}
+              className="liquid-pill-btn inline-flex items-center justify-center gap-2 px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>
+                {signingIn || authSyncing
+                  ? lang === 'es'
+                    ? 'Conectando...'
+                    : 'Signing in...'
+                  : t.signInGoogle}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={signingIn || authSyncing}
+              onClick={handleRedirectLogin}
+              className="text-xs font-medium text-sky-700 dark:text-sky-400 hover:underline cursor-pointer"
+            >
+              {lang === 'es'
+                ? '¿No abre la ventana en tu celular? Iniciar por redirección'
+                : 'Popup blocked on mobile? Sign in with redirect'}
+            </button>
+
+            {inIframe && typeof window !== 'undefined' && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white underline"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>
+                  {lang === 'es'
+                    ? 'Abrir en una pestaña nueva para iniciar sesión'
+                    : 'Open in a new tab to sign in'}
+                </span>
+              </a>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -183,24 +325,6 @@ export function AccountView({
           </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          {(dbUser.role === 'admin' || !hasAdminOwner) && (
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="liquid-pill-btn inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-xs font-semibold cursor-pointer"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              <span>
-                {dbUser.role === 'admin'
-                  ? lang === 'es'
-                    ? 'Abrir Panel Jefe'
-                    : 'Open Owner Panel'
-                  : lang === 'es'
-                    ? 'Reclamar Panel Jefe'
-                    : 'Claim Owner Panel'}
-              </span>
-            </button>
-          )}
           <button
             type="button"
             onClick={() => logOut()}

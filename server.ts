@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { GoogleGenAI, ImageTask, ThinkingLevel } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
@@ -21,10 +21,58 @@ import {
 } from './src/db/schema.ts';
 import { ensureDatabaseSeeded } from './src/db/seed.ts';
 import { computeVariantPricing, isPromotionCurrentlyActive } from './src/lib/pricing.ts';
-import { optionalAuth, requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { optionalAuth, requireAuth, requireOwner, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  hashOwnerPasscode,
+  issueOwnerToken,
+  verifyEnvOwnerPasscode,
+  verifyOwnerPasscodeHash,
+} from './src/lib/owner-auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function sanitizeSettings(s: typeof storeSettings.$inferSelect | undefined) {
+  if (!s) return undefined;
+  const { ownerPasscodeHash: _omit, ...safe } = s;
+  return safe;
+}
+
+function getEnvOwnerCode(): string {
+  return process.env['OWNER_ACCESS_CODE']?.trim() || '';
+}
+
+const ownerLoginAttempts = new Map<string, { fails: number; blockedUntil: number }>();
+
+function isAllowedCorsOrigin(origin: string, hostHeader?: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (hostHeader && parsed.host === hostHeader) return true;
+    const appUrl = process.env['APP_URL']?.trim();
+    if (appUrl && new URL(appUrl).origin === parsed.origin) return true;
+    const extra = (process.env['CORS_ALLOWED_ORIGINS'] || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (extra.includes(parsed.origin)) return true;
+    if (
+      parsed.protocol === 'https:' &&
+      (/^([a-z0-9-]+\.)*run\.app$/i.test(parsed.hostname) ||
+        /^([a-z0-9-]+\.)*aistudio\.google\.com$/i.test(parsed.hostname))
+    ) {
+      return true;
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 let seedPromise: Promise<void> | null = null;
 async function ensureSeededLazy(): Promise<void> {
@@ -40,6 +88,26 @@ async function ensureSeededLazy(): Promise<void> {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '6mb' }));
+
+// Support cross-origin requests from verified deployment domains
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && isAllowedCorsOrigin(origin, req.headers.host)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
 
 // Lazy seed trigger on API routes (never on startup/module load)
 app.use('/api', async (_req, res, next) => {
@@ -101,11 +169,16 @@ app.get('/api/storefront', async (_req, res) => {
       };
     });
 
+    const envCode = getEnvOwnerCode();
+    const ownerCodeConfigured = Boolean(envCode || settings?.ownerPasscodeHash);
+
     res.json({
-      settings,
+      settings: sanitizeSettings(settings),
       banners: activeBanners,
       promotions: activePromos,
       products: enrichedProducts,
+      ownerCodeConfigured,
+      ownerCodeEnvManaged: Boolean(envCode),
     });
   } catch (error) {
     console.error('Failed to load storefront:', error);
@@ -489,7 +562,7 @@ app.get('/api/orders/track/:orderNumber', optionalAuth, async (req: AuthRequest,
       return;
     }
 
-    const isOwner = req.dbUser && (req.dbUser.role === 'admin' || order.userId === req.dbUser.id);
+    const isOwner = Boolean(req.isOwner || (req.dbUser && order.userId === req.dbUser.id));
     const emailMatches = emailQuery && order.customerEmail.toLowerCase() === emailQuery;
 
     if (!isOwner && !emailMatches) {
@@ -509,14 +582,8 @@ app.get('/api/orders/track/:orderNumber', optionalAuth, async (req: AuthRequest,
 
 app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const [{ value: adminCount }] = await db
-      .select({ value: count() })
-      .from(users)
-      .where(eq(users.role, 'admin'));
-
     res.json({
       user: req.dbUser,
-      hasAdminOwner: adminCount > 0,
     });
   } catch (error) {
     console.error('Failed to fetch user profile:', error);
@@ -524,36 +591,169 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/admin/claim-owner', requireAuth, async (req: AuthRequest, res) => {
+// ======================== OWNER ACCESS CODE AUTH ========================
+
+app.get('/api/owner/status', async (_req, res) => {
   try {
-    const result = await db.transaction(async (tx) => {
-      const [{ value: adminCount }] = await tx
-        .select({ value: count() })
-        .from(users)
-        .where(eq(users.role, 'admin'));
-
-      if (adminCount > 0) {
-        return { claimed: false as const };
-      }
-
-      const [updated] = await tx
-        .update(users)
-        .set({ role: 'admin' })
-        .where(eq(users.id, req.dbUser!.id))
-        .returning();
-
-      return { claimed: true as const, user: updated };
+    const [settings] = await db.select().from(storeSettings).limit(1);
+    const envCode = getEnvOwnerCode();
+    res.json({
+      ownerCodeConfigured: Boolean(envCode || settings?.ownerPasscodeHash),
+      ownerCodeEnvManaged: Boolean(envCode),
     });
+  } catch (error) {
+    console.error('Failed to load owner status:', error);
+    res.status(500).json({ error: 'Failed to load owner status' });
+  }
+});
 
-    if (!result.claimed) {
-      res.status(403).json({ error: 'An authorized store owner is already configured.' });
+app.post('/api/owner/setup', async (req, res) => {
+  try {
+    const envCode = getEnvOwnerCode();
+    if (envCode) {
+      res.status(403).json({
+        error: 'El código de propietario ya está definido en la configuración del servidor.',
+      });
       return;
     }
 
-    res.json({ user: result.user });
+    const rawCode = typeof req.body?.accessCode === 'string' ? req.body.accessCode.trim() : '';
+    if (rawCode.length < 4 || rawCode.length > 128) {
+      res.status(400).json({
+        error: 'El código de propietario debe tener entre 4 y 128 caracteres.',
+      });
+      return;
+    }
+
+    const passcodeHash = hashOwnerPasscode(rawCode);
+    const saved = await db.transaction(async (tx) => {
+      const [settings] = await tx.select().from(storeSettings).limit(1);
+      if (!settings) {
+        throw new Error('Store settings missing');
+      }
+      if (settings.ownerPasscodeHash) {
+        return false;
+      }
+      await tx
+        .update(storeSettings)
+        .set({ ownerPasscodeHash: passcodeHash, updatedAt: new Date() })
+        .where(eq(storeSettings.id, settings.id));
+      return true;
+    });
+
+    if (!saved) {
+      res.status(403).json({
+        error: 'Ya existe un código de propietario configurado. Inicia sesión con él.',
+      });
+      return;
+    }
+
+    const session = issueOwnerToken();
+    res.status(201).json({
+      ...session,
+      ownerCodeConfigured: true,
+      ownerCodeEnvManaged: false,
+    });
   } catch (error) {
-    console.error('Owner claim failed:', error);
-    res.status(500).json({ error: 'Failed to claim owner role' });
+    console.error('Owner code setup failed:', error);
+    res.status(500).json({ error: 'No se pudo configurar el código de propietario.' });
+  }
+});
+
+app.post('/api/owner/login', async (req, res) => {
+  try {
+    const ip = req.ip || 'unknown';
+    const now = Date.now();
+    const record = ownerLoginAttempts.get(ip);
+    if (record && record.blockedUntil > now) {
+      res.status(429).json({
+        error: 'Demasiados intentos incorrectos. Espera unos minutos antes de intentar de nuevo.',
+      });
+      return;
+    }
+
+    const rawCode = typeof req.body?.accessCode === 'string' ? req.body.accessCode.trim() : '';
+    if (!rawCode) {
+      res.status(400).json({ error: 'Ingresa el código de propietario.' });
+      return;
+    }
+
+    const envCode = getEnvOwnerCode();
+    let valid = false;
+
+    if (envCode) {
+      valid = verifyEnvOwnerPasscode(rawCode, envCode);
+    } else {
+      const [settings] = await db.select().from(storeSettings).limit(1);
+      if (!settings?.ownerPasscodeHash) {
+        res.status(400).json({
+          error: 'Aún no se ha creado un código de propietario.',
+          needsSetup: true,
+        });
+        return;
+      }
+      valid = verifyOwnerPasscodeHash(rawCode, settings.ownerPasscodeHash);
+    }
+
+    if (!valid) {
+      const nextFails = (record?.fails ?? 0) + 1;
+      ownerLoginAttempts.set(ip, {
+        fails: nextFails,
+        blockedUntil: nextFails >= 10 ? now + 10 * 60 * 1000 : 0,
+      });
+      res.status(401).json({ error: 'Código de propietario incorrecto.' });
+      return;
+    }
+
+    ownerLoginAttempts.delete(ip);
+    const session = issueOwnerToken();
+    res.json({
+      ...session,
+      ownerCodeConfigured: true,
+      ownerCodeEnvManaged: Boolean(envCode),
+    });
+  } catch (error) {
+    console.error('Owner login failed:', error);
+    res.status(500).json({ error: 'Error verificando el código de propietario.' });
+  }
+});
+
+app.post('/api/owner/change-code', requireOwner, async (req, res) => {
+  try {
+    if (getEnvOwnerCode()) {
+      res.status(400).json({
+        error: 'El código está gestionado por la variable OWNER_ACCESS_CODE del servidor.',
+      });
+      return;
+    }
+
+    const currentCode = typeof req.body?.currentCode === 'string' ? req.body.currentCode.trim() : '';
+    const newCode = typeof req.body?.newCode === 'string' ? req.body.newCode.trim() : '';
+
+    if (newCode.length < 4 || newCode.length > 128) {
+      res.status(400).json({
+        error: 'El nuevo código debe tener entre 4 y 128 caracteres.',
+      });
+      return;
+    }
+
+    const [settings] = await db.select().from(storeSettings).limit(1);
+    if (!settings?.ownerPasscodeHash || !verifyOwnerPasscodeHash(currentCode, settings.ownerPasscodeHash)) {
+      res.status(401).json({ error: 'El código actual es incorrecto.' });
+      return;
+    }
+
+    const newHash = hashOwnerPasscode(newCode);
+    await db
+      .update(storeSettings)
+      .set({ ownerPasscodeHash: newHash, updatedAt: new Date() })
+      .where(eq(storeSettings.id, settings.id));
+
+    const session = issueOwnerToken();
+    res.json({ ok: true, ...session });
+  } catch (error) {
+    console.error('Owner code change failed:', error);
+    res.status(500).json({ error: 'No se pudo actualizar el código de propietario.' });
   }
 });
 
@@ -712,7 +912,7 @@ app.get('/api/account/orders', requireAuth, async (req: AuthRequest, res) => {
 
 // ======================== PRIVATE OWNER ADMIN ROUTES ========================
 
-app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
+app.get('/api/admin/overview', requireOwner, async (_req, res) => {
   try {
     const [settings] = await db.select().from(storeSettings).limit(1);
     const allBanners = await db.select().from(banners).orderBy(banners.sortOrder, banners.id);
@@ -749,7 +949,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
         totalDiscountsAppliedCents,
         topSelling,
       },
-      settings,
+      settings: sanitizeSettings(settings),
       banners: allBanners,
       promotions: allPromos,
       products: allProducts.map((p) => ({
@@ -767,7 +967,7 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
   }
 });
 
-app.post('/api/admin/products', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/admin/products', requireOwner, async (req, res) => {
   try {
     const body = req.body as typeof products.$inferInsert;
     if (!body.name?.trim() || !body.slug?.trim() || !body.category?.trim()) {
@@ -809,7 +1009,7 @@ app.post('/api/admin/products', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
-app.patch('/api/admin/products/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/products/:id', requireOwner, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const body = req.body as Partial<typeof products.$inferInsert>;
@@ -847,13 +1047,13 @@ app.patch('/api/admin/products/:id', requireAuth, requireAdmin, async (req, res)
   }
 });
 
-app.delete('/api/admin/products/:id', requireAuth, requireAdmin, async (req, res) => {
+app.delete('/api/admin/products/:id', requireOwner, async (req, res) => {
   const id = Number(req.params.id);
   await db.delete(products).where(eq(products.id, id));
   res.json({ ok: true });
 });
 
-app.post('/api/admin/products/:productId/variants', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/admin/products/:productId/variants', requireOwner, async (req, res) => {
   try {
     const productId = Number(req.params.productId);
     const body = req.body as typeof productVariants.$inferInsert;
@@ -893,7 +1093,7 @@ app.post('/api/admin/products/:productId/variants', requireAuth, requireAdmin, a
   }
 });
 
-app.patch('/api/admin/variants/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/variants/:id', requireOwner, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const body = req.body as Partial<typeof productVariants.$inferInsert>;
@@ -927,13 +1127,13 @@ app.patch('/api/admin/variants/:id', requireAuth, requireAdmin, async (req, res)
   }
 });
 
-app.delete('/api/admin/variants/:id', requireAuth, requireAdmin, async (req, res) => {
+app.delete('/api/admin/variants/:id', requireOwner, async (req, res) => {
   const id = Number(req.params.id);
   await db.delete(productVariants).where(eq(productVariants.id, id));
   res.json({ ok: true });
 });
 
-app.post('/api/admin/promotions', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/admin/promotions', requireOwner, async (req, res) => {
   try {
     const body = req.body as typeof promotions.$inferInsert & {
       startsAt?: string | null;
@@ -963,7 +1163,7 @@ app.post('/api/admin/promotions', requireAuth, requireAdmin, async (req, res) =>
   }
 });
 
-app.patch('/api/admin/promotions/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/promotions/:id', requireOwner, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const body = req.body as Partial<typeof promotions.$inferInsert> & {
@@ -996,13 +1196,13 @@ app.patch('/api/admin/promotions/:id', requireAuth, requireAdmin, async (req, re
   }
 });
 
-app.delete('/api/admin/promotions/:id', requireAuth, requireAdmin, async (req, res) => {
+app.delete('/api/admin/promotions/:id', requireOwner, async (req, res) => {
   const id = Number(req.params.id);
   await db.delete(promotions).where(eq(promotions.id, id));
   res.json({ ok: true });
 });
 
-app.post('/api/admin/banners', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/admin/banners', requireOwner, async (req, res) => {
   try {
     const body = req.body as typeof banners.$inferInsert;
     const [created] = await db
@@ -1029,7 +1229,7 @@ app.post('/api/admin/banners', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
-app.patch('/api/admin/banners/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/banners/:id', requireOwner, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const body = req.body as Partial<typeof banners.$inferInsert>;
@@ -1057,13 +1257,13 @@ app.patch('/api/admin/banners/:id', requireAuth, requireAdmin, async (req, res) 
   }
 });
 
-app.delete('/api/admin/banners/:id', requireAuth, requireAdmin, async (req, res) => {
+app.delete('/api/admin/banners/:id', requireOwner, async (req, res) => {
   const id = Number(req.params.id);
   await db.delete(banners).where(eq(banners.id, id));
   res.json({ ok: true });
 });
 
-app.patch('/api/admin/orders/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/orders/:id', requireOwner, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { status, trackingNumber, paymentStatus, decisionReason } = req.body as {
@@ -1134,7 +1334,7 @@ app.patch('/api/admin/orders/:id', requireAuth, requireAdmin, async (req, res) =
   }
 });
 
-app.patch('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/admin/settings', requireOwner, async (req, res) => {
   try {
     const [existing] = await db.select().from(storeSettings).limit(1);
     if (!existing) {
@@ -1173,7 +1373,7 @@ app.patch('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => 
       .where(eq(storeSettings.id, existing.id))
       .returning();
 
-    res.json({ settings: updated });
+    res.json({ settings: sanitizeSettings(updated) });
   } catch (error) {
     console.error('Settings update failed:', error);
     res.status(400).json({ error: 'Failed to update store settings' });
@@ -1182,7 +1382,7 @@ app.patch('/api/admin/settings', requireAuth, requireAdmin, async (req, res) => 
 
 // ======================== NANO BANANA 3 LAYERED SVG CREATIVE STUDIO ========================
 
-app.post('/api/admin/generate-layered-svg', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/admin/generate-layered-svg', requireOwner, async (req, res) => {
   try {
     const apiKey = process.env['GEMINI_API_KEY']?.trim();
     if (!apiKey) {

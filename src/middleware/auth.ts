@@ -4,17 +4,17 @@ import { eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
+import { isOwnerBearerToken, verifyOwnerToken } from '../lib/owner-auth.ts';
 
 export interface AuthRequest extends Request {
   user?: DecodedIdToken;
   dbUser?: typeof users.$inferSelect;
+  isOwner?: boolean;
 }
 
 export async function syncDbUser(decoded: DecodedIdToken) {
   const email = decoded.email ?? '';
   const displayName = decoded.name ?? null;
-  const ownerEmail = process.env['OWNER_EMAIL']?.trim().toLowerCase();
-  const isEnvOwner = Boolean(ownerEmail && email.toLowerCase() === ownerEmail);
 
   const existing = await db
     .select()
@@ -24,13 +24,11 @@ export async function syncDbUser(decoded: DecodedIdToken) {
 
   if (existing.length > 0) {
     const row = existing[0];
-    const nextRole = isEnvOwner ? 'admin' : row.role;
     const [updated] = await db
       .update(users)
       .set({
         email: email || row.email,
         displayName: displayName ?? row.displayName,
-        role: nextRole,
       })
       .where(eq(users.id, row.id))
       .returning();
@@ -43,7 +41,7 @@ export async function syncDbUser(decoded: DecodedIdToken) {
       uid: decoded.uid,
       email: email || `${decoded.uid}@user.local`,
       displayName,
-      role: isEnvOwner ? 'admin' : 'customer',
+      role: 'customer',
     })
     .onConflictDoUpdate({
       target: users.uid,
@@ -72,6 +70,13 @@ export const optionalAuth = async (
     next();
     return;
   }
+  if (isOwnerBearerToken(token)) {
+    if (verifyOwnerToken(token)) {
+      req.isOwner = true;
+    }
+    next();
+    return;
+  }
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     req.user = decoded;
@@ -94,8 +99,8 @@ export const requireAuth = async (
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized: Empty token' });
+  if (!token || isOwnerBearerToken(token)) {
+    res.status(401).json({ error: 'Unauthorized: Customer sign-in required' });
     return;
   }
 
@@ -112,14 +117,23 @@ export const requireAuth = async (
   }
 };
 
-export const requireAdmin = async (
+export const requireOwner = (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-): Promise<void> => {
-  if (!req.dbUser || req.dbUser.role !== 'admin') {
-    res.status(403).json({ error: 'Forbidden: Store owner authorization required' });
+): void => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Código de propietario requerido.' });
     return;
   }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!verifyOwnerToken(token)) {
+    res.status(401).json({ error: 'Sesión de propietario expirada o inválida.' });
+    return;
+  }
+
+  req.isOwner = true;
   next();
 };

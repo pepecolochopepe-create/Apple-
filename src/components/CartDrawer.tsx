@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ShoppingBag, Trash2, Truck, X } from 'lucide-react';
 import type { Lang, LocalCartItem, Product, ServerQuote } from '../types/store';
@@ -36,6 +36,9 @@ export function CartDrawer({
   onCheckout,
 }: CartDrawerProps) {
   const [codeInput, setCodeInput] = useState(promoCode);
+  useEffect(() => {
+    setCodeInput(promoCode);
+  }, [promoCode]);
   const t = T[lang];
 
   const findProductAndVariant = (item: LocalCartItem) => {

@@ -19,6 +19,7 @@ import type {
   StoreSettings,
 } from '../types/store';
 import { formatUSD } from '../lib/i18n';
+import { copyTextToClipboard, parseJsonSafe } from '../lib/api';
 import { authFetch, optionalAuthFetch } from '../lib/firebase';
 
 interface CheckoutViewProps {
@@ -97,13 +98,9 @@ export function CheckoutView({
   }, [dbUser]);
 
   const handleCopyOwnerHandle = async () => {
-    try {
-      await navigator.clipboard.writeText(ownerDiscord);
-      setCopiedOwnerHandle(true);
-      setTimeout(() => setCopiedOwnerHandle(false), 2200);
-    } catch {
-      setCopiedOwnerHandle(false);
-    }
+    const ok = await copyTextToClipboard(ownerDiscord);
+    setCopiedOwnerHandle(ok);
+    if (ok) setTimeout(() => setCopiedOwnerHandle(false), 2200);
   };
 
   if (confirmedOrder) {
@@ -118,13 +115,9 @@ export function CheckoutView({
     ].join('\n');
 
     const handleCopyDiscord = async () => {
-      try {
-        await navigator.clipboard.writeText(discordReceiptText);
-        setCopiedDiscord(true);
-        setTimeout(() => setCopiedDiscord(false), 2500);
-      } catch {
-        setCopiedDiscord(false);
-      }
+      const ok = await copyTextToClipboard(discordReceiptText);
+      setCopiedDiscord(ok);
+      if (ok) setTimeout(() => setCopiedDiscord(false), 2500);
     };
 
     return (
@@ -295,7 +288,7 @@ export function CheckoutView({
           notes,
         }),
       });
-      const data = (await res.json()) as { order?: OrderRecord; error?: string };
+      const data = await parseJsonSafe<{ order?: OrderRecord }>(res);
       if (!res.ok || !data.order) {
         setError(data.error || 'Unable to submit order');
       } else {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import type {
@@ -13,7 +13,8 @@ import type {
   StoreSettings,
 } from './types/store';
 import { CATEGORY_LABELS } from './lib/i18n';
-import { auth, authFetch } from './lib/firebase';
+import { apiUrl, parseJsonSafe } from './lib/api';
+import { auth, authFetch, checkRedirectAuthError, formatFirebaseAuthError } from './lib/firebase';
 import { LiquidHeader, type ActiveRoute } from './components/LiquidHeader';
 import { StorefrontHome } from './components/StorefrontHome';
 import { ProductConfigurator } from './components/ProductConfigurator';
@@ -70,10 +71,16 @@ export default function App() {
   const [cartOpen, setCartOpen] = useState(false);
   const [quote, setQuote] = useState<ServerQuote | null>(null);
 
-  // Auth & Favorites
+  // Auth, Owner Access Token (in-memory only) & Favorites
   const [dbUser, setDbUser] = useState<DbUser | null>(null);
-  const [hasAdminOwner, setHasAdminOwner] = useState(true);
+  const [ownerToken, setOwnerToken] = useState<string | null>(null);
+  const [ownerCodeConfigured, setOwnerCodeConfigured] = useState(true);
+  const [ownerCodeEnvManaged, setOwnerCodeEnvManaged] = useState(false);
+  const [authSyncing, setAuthSyncing] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [favoriteIds, setFavoriteIds] = useState<number[]>([]);
+  const cartCountRef = useRef(cartItems.length);
+  cartCountRef.current = cartItems.length;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -87,19 +94,26 @@ export default function App() {
   const loadStorefront = useCallback(async () => {
     setStoreError(null);
     try {
-      const res = await fetch('/api/storefront');
-      const data = (await res.json()) as {
+      const res = await fetch(apiUrl('/api/storefront'));
+      const data = await parseJsonSafe<{
         settings?: StoreSettings;
         banners?: Banner[];
         promotions?: Promotion[];
         products?: Product[];
-        error?: string;
-      };
+        ownerCodeConfigured?: boolean;
+        ownerCodeEnvManaged?: boolean;
+      }>(res);
       if (!res.ok) throw new Error(data.error || 'Failed to load storefront');
       setSettings(data.settings);
       setBanners(data.banners ?? []);
       setPromotions(data.promotions ?? []);
       setProducts(data.products ?? []);
+      if (typeof data.ownerCodeConfigured === 'boolean') {
+        setOwnerCodeConfigured(data.ownerCodeConfigured);
+      }
+      if (typeof data.ownerCodeEnvManaged === 'boolean') {
+        setOwnerCodeEnvManaged(data.ownerCodeEnvManaged);
+      }
     } catch (err: unknown) {
       setStoreError(err instanceof Error ? err.message : 'Unable to connect to store');
     } finally {
@@ -111,30 +125,49 @@ export default function App() {
     loadStorefront();
   }, [loadStorefront]);
 
+  useEffect(() => {
+    checkRedirectAuthError().then((code) => {
+      if (code) {
+        setAuthError(formatFirebaseAuthError(code, lang).message);
+      }
+    });
+  }, [lang]);
+
   const syncAuthProfile = useCallback(async () => {
     if (!auth.currentUser) {
       setDbUser(null);
       setFavoriteIds([]);
+      setAuthSyncing(false);
       return;
     }
+    setAuthSyncing(true);
+    setAuthError(null);
     try {
-      const res = await authFetch('/api/auth/me');
-      if (res.ok) {
-        const data = (await res.json()) as { user: DbUser; hasAdminOwner: boolean };
-        setDbUser(data.user);
-        setHasAdminOwner(data.hasAdminOwner);
+      let res = await authFetch('/api/auth/me');
+      if (res.status === 401 && auth.currentUser) {
+        await auth.currentUser.getIdToken(true);
+        res = await authFetch('/api/auth/me');
       }
-      const favRes = await authFetch('/api/account/favorites');
-      if (favRes.ok) {
-        const favData = (await favRes.json()) as { productIds: number[] };
+      const data = await parseJsonSafe<{ user?: DbUser }>(res);
+      if (!res.ok || !data.user) {
+        throw new Error(data.error || `Error (${res.status}) verifying account session`);
+      }
+      setDbUser(data.user);
+
+      const [favRes, cartRes] = await Promise.all([
+        authFetch('/api/account/favorites').catch(() => null),
+        authFetch('/api/account/cart').catch(() => null),
+      ]);
+
+      if (favRes && favRes.ok) {
+        const favData = await parseJsonSafe<{ productIds?: number[] }>(favRes);
         setFavoriteIds(favData.productIds ?? []);
       }
-      const cartRes = await authFetch('/api/account/cart');
-      if (cartRes.ok) {
-        const cartData = (await cartRes.json()) as {
-          items: Array<{ productId: number; variantId: number; quantity: number }>;
-        };
-        if (cartData.items && cartData.items.length > 0 && cartItems.length === 0) {
+      if (cartRes && cartRes.ok) {
+        const cartData = await parseJsonSafe<{
+          items?: Array<{ productId: number; variantId: number; quantity: number }>;
+        }>(cartRes);
+        if (cartData.items && cartData.items.length > 0 && cartCountRef.current === 0) {
           setCartItems(
             cartData.items.map((i) => ({
               productId: i.productId,
@@ -144,10 +177,16 @@ export default function App() {
           );
         }
       }
-    } catch {
-      // Ignore auth sync error
+    } catch (err: unknown) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo conectar tu sesión con el servidor. Intenta de nuevo.',
+      );
+    } finally {
+      setAuthSyncing(false);
     }
-  }, [cartItems.length]);
+  }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
@@ -156,6 +195,7 @@ export default function App() {
       } else {
         setDbUser(null);
         setFavoriteIds([]);
+        setAuthSyncing(false);
       }
     });
     return () => unsub();
@@ -185,15 +225,15 @@ export default function App() {
       return;
     }
     let active = true;
-    fetch('/api/cart/quote', {
+    fetch(apiUrl('/api/cart/quote'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: cartItems, promoCode, shippingMethod }),
     })
       .then(async (res) => {
-        const data = (await res.json()) as ServerQuote & { error?: string };
+        const data = await parseJsonSafe<ServerQuote>(res);
         if (active && res.ok) {
-          setQuote(data);
+          setQuote(data as ServerQuote);
         }
       })
       .catch(() => {});
@@ -257,12 +297,16 @@ export default function App() {
       setRoute({ view: 'account' });
       return;
     }
-    const res = await authFetch(`/api/account/favorites/${productId}`, { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { favorited: boolean };
-      setFavoriteIds((prev) =>
-        data.favorited ? [...new Set([...prev, productId])] : prev.filter((id) => id !== productId),
-      );
+    try {
+      const res = await authFetch(`/api/account/favorites/${productId}`, { method: 'POST' });
+      if (res.ok) {
+        const data = await parseJsonSafe<{ favorited: boolean }>(res);
+        setFavoriteIds((prev) =>
+          data.favorited ? [...new Set([...prev, productId])] : prev.filter((id) => id !== productId),
+        );
+      }
+    } catch {
+      // ignore network error on favorite toggle
     }
   };
 
@@ -292,6 +336,7 @@ export default function App() {
         onJumpToSection={jumpToSection}
         onOpenCart={() => setCartOpen(true)}
         onToggleTheme={() => setDarkMode((d) => !d)}
+        onToggleLang={() => setLang((l) => (l === 'es' ? 'en' : 'es'))}
       />
 
       <main className="flex-1">
@@ -378,7 +423,8 @@ export default function App() {
                 <AccountView
                   lang={lang}
                   dbUser={dbUser}
-                  hasAdminOwner={hasAdminOwner}
+                  authSyncing={authSyncing}
+                  authError={authError}
                   products={products}
                   favoriteIds={favoriteIds}
                   onToggleFavorite={toggleFavorite}
@@ -386,21 +432,23 @@ export default function App() {
                     setRoute({ view: 'product', slug });
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  onOpenAdmin={() => {
-                    setRoute({ view: 'admin' });
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
                   onProfileUpdated={syncAuthProfile}
+                  onClearAuthError={() => setAuthError(null)}
                 />
               )}
 
               {route.view === 'admin' && (
                 <AdminDashboard
                   lang={lang}
-                  dbUser={dbUser}
-                  hasAdminOwner={hasAdminOwner}
+                  ownerToken={ownerToken}
+                  ownerCodeConfigured={ownerCodeConfigured}
+                  ownerCodeEnvManaged={ownerCodeEnvManaged}
+                  onOwnerAuthenticated={(token) => {
+                    setOwnerToken(token);
+                    setOwnerCodeConfigured(true);
+                  }}
+                  onOwnerLock={() => setOwnerToken(null)}
                   onRefreshStorefront={loadStorefront}
-                  onOwnerClaimed={syncAuthProfile}
                 />
               )}
             </motion.div>

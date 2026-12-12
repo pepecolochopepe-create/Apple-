@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Menu, Moon, ShoppingBag, Sun, X } from 'lucide-react';
+import { Globe, Menu, Moon, ShoppingBag, Sun, X } from 'lucide-react';
 import type { Banner, Lang } from '../types/store';
 import { T } from '../lib/i18n';
 
@@ -20,6 +20,7 @@ interface LiquidHeaderProps {
   onJumpToSection: (sectionId: string, filterMode?: 'all' | 'offers') => void;
   onOpenCart: () => void;
   onToggleTheme: () => void;
+  onToggleLang?: () => void;
 }
 
 export function LiquidHeader({
@@ -32,6 +33,7 @@ export function LiquidHeader({
   onJumpToSection,
   onOpenCart,
   onToggleTheme,
+  onToggleLang,
 }: LiquidHeaderProps) {
   const [stripDismissed, setStripDismissed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -124,8 +126,19 @@ export function LiquidHeader({
             </button>
           </nav>
 
-          {/* Zone 3: Theme Toggle + Bag Action */}
+          {/* Zone 3: Language, Theme Toggle + Bag Action */}
           <div className="flex items-center gap-2 shrink-0">
+            {onToggleLang && (
+              <button
+                type="button"
+                onClick={onToggleLang}
+                title={lang === 'es' ? 'Switch to English' : 'Cambiar a Español'}
+                className="hidden sm:inline-flex items-center gap-1 px-2.5 h-9 rounded-full liquid-glass-subtle text-xs font-semibold text-zinc-800 dark:text-zinc-100 cursor-pointer"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>{lang.toUpperCase()}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onToggleTheme}
@@ -220,10 +233,24 @@ export function LiquidHeader({
                 onNavigate({ view: 'admin' });
                 setMobileMenuOpen(false);
               }}
-              className="px-3 py-2 rounded-lg text-zinc-800 dark:text-zinc-100"
+              className={`px-3 py-2 rounded-lg text-zinc-800 dark:text-zinc-100 ${
+                route.view === 'admin' ? 'bg-black/10 dark:bg-white/15 font-bold' : ''
+              }`}
             >
               {t.navAdmin}
             </button>
+            {onToggleLang && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleLang();
+                  setMobileMenuOpen(false);
+                }}
+                className="px-3 py-2 rounded-lg text-sky-700 dark:text-sky-400 font-semibold"
+              >
+                {lang === 'es' ? 'English (EN)' : 'Español (ES)'}
+              </button>
+            )}
           </div>
         )}
       </header>

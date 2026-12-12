@@ -12,10 +12,11 @@ import {
   Type as TypeIcon,
 } from 'lucide-react';
 import type { Lang } from '../types/store';
-import { authFetch } from '../lib/firebase';
+import { ownerFetch, parseJsonSafe } from '../lib/api';
 
 interface LayeredSvgStudioProps {
   lang: Lang;
+  ownerToken: string;
   onApplyToHeroBanner: (svgMarkup: string) => Promise<void>;
 }
 
@@ -59,7 +60,7 @@ const STARTER_LIQUID_BANNER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewB
   </g>
 </svg>`;
 
-export function LayeredSvgStudio({ lang, onApplyToHeroBanner }: LayeredSvgStudioProps) {
+export function LayeredSvgStudio({ lang, ownerToken, onApplyToHeroBanner }: LayeredSvgStudioProps) {
   const [prompt, setPrompt] = useState(
     'Luxury minimalist Liquid Glass promotional vector banner for Apple - Tampa featuring titanium smartphone silhouette and coastal Tampa horizon',
   );
@@ -174,13 +175,13 @@ export function LayeredSvgStudio({ lang, onApplyToHeroBanner }: LayeredSvgStudio
     setGenerating(true);
     setError(null);
     try {
-      const res = await authFetch('/api/admin/generate-layered-svg', {
+      const res = await ownerFetch('/api/admin/generate-layered-svg', ownerToken, {
         method: 'POST',
         body: JSON.stringify({ prompt, aspectRatio: '16:9' }),
       });
-      const data = (await res.json()) as { svgMarkup?: string; error?: string };
-      if (!res.ok || !data.svgMarkup) {
-        setError(data.error || 'Failed to generate layered SVG');
+      const data = await parseJsonSafe<{ svgMarkup?: string; error?: string }>(res);
+      if (!res.ok || !data?.svgMarkup) {
+        setError(data?.error || 'Failed to generate layered SVG');
       } else {
         setRawSvg(DOMPurify.sanitize(data.svgMarkup, { USE_PROFILES: { svg: true } }));
       }

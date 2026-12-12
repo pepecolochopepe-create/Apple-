@@ -62,6 +62,7 @@ export const storeSettings = pgTable('store_settings', {
   freeShippingThresholdCents: integer('free_shipping_threshold_cents').notNull().default(50000),
   independentNoticeEs: text('independent_notice_es').notNull(),
   independentNoticeEn: text('independent_notice_en').notNull(),
+  ownerPasscodeHash: text('owner_passcode_hash'),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 

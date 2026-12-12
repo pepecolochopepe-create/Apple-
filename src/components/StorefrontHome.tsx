@@ -24,6 +24,7 @@ import type {
   StoreSettings,
 } from '../types/store';
 import { CATEGORY_LABELS, T, formatUSD } from '../lib/i18n';
+import { apiUrl, copyTextToClipboard, parseJsonSafe } from '../lib/api';
 import { ProductCard } from './ProductCard';
 
 interface StorefrontHomeProps {
@@ -202,13 +203,9 @@ export function StorefrontHome({
   );
 
   const handleCopyOwner = async () => {
-    try {
-      await navigator.clipboard.writeText(ownerDiscord);
-      setCopiedOwner(true);
-      setTimeout(() => setCopiedOwner(false), 2200);
-    } catch {
-      setCopiedOwner(false);
-    }
+    const ok = await copyTextToClipboard(ownerDiscord);
+    setCopiedOwner(ok);
+    if (ok) setTimeout(() => setCopiedOwner(false), 2200);
   };
 
   const handleTrackOrder = async (e: React.FormEvent) => {
@@ -219,9 +216,11 @@ export function StorefrontHome({
     setTrackedOrder(null);
     try {
       const res = await fetch(
-        `/api/orders/track/${encodeURIComponent(trackOrderNumber.trim())}?email=${encodeURIComponent(trackEmail.trim())}`,
+        apiUrl(
+          `/api/orders/track/${encodeURIComponent(trackOrderNumber.trim())}?email=${encodeURIComponent(trackEmail.trim())}`,
+        ),
       );
-      const data = (await res.json()) as { order?: OrderRecord; error?: string };
+      const data = await parseJsonSafe<{ order?: OrderRecord }>(res);
       if (!res.ok || !data.order) {
         setTrackError(data.error || 'No se encontró el pedido.');
       } else {

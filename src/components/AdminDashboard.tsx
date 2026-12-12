@@ -2,22 +2,25 @@ import { useEffect, useState } from 'react';
 import {
   BarChart3,
   CheckCircle2,
+  Edit3,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
+  KeyRound,
   Lock,
-  LogIn,
   MessageSquare,
   Package,
   Plus,
   Search,
   Settings,
-  ShieldAlert,
+  ShieldCheck,
   Tag,
   Trash2,
+  Unlock,
   XCircle,
 } from 'lucide-react';
 import type {
   Banner,
-  DbUser,
   Lang,
   OrderRecord,
   Product,
@@ -25,15 +28,17 @@ import type {
   StoreSettings,
 } from '../types/store';
 import { CATEGORY_LABELS, formatUSD } from '../lib/i18n';
-import { authFetch, signInWithGoogle } from '../lib/firebase';
+import { apiUrl, ownerFetch, parseJsonSafe } from '../lib/api';
 import { LayeredSvgStudio } from './LayeredSvgStudio';
 
 interface AdminDashboardProps {
   lang: Lang;
-  dbUser: DbUser | null;
-  hasAdminOwner: boolean;
+  ownerToken: string | null;
+  ownerCodeConfigured: boolean;
+  ownerCodeEnvManaged: boolean;
+  onOwnerAuthenticated: (token: string) => void;
+  onOwnerLock: () => void;
   onRefreshStorefront: () => void;
-  onOwnerClaimed: () => void;
 }
 
 interface AdminOverviewData {
@@ -54,16 +59,32 @@ interface AdminOverviewData {
 
 export function AdminDashboard({
   lang,
-  dbUser,
-  hasAdminOwner,
+  ownerToken,
+  ownerCodeConfigured,
+  ownerCodeEnvManaged,
+  onOwnerAuthenticated,
+  onOwnerLock,
   onRefreshStorefront,
-  onOwnerClaimed,
 }: AdminDashboardProps) {
   const [tab, setTab] = useState<'kpis' | 'products' | 'promotions' | 'orders' | 'banners' | 'settings'>('kpis');
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [claiming, setClaiming] = useState(false);
+  const [actionNotice, setActionNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Owner Access Code Login / First-Run Setup state
+  const [accessCodeInput, setAccessCodeInput] = useState('');
+  const [confirmCodeInput, setConfirmCodeInput] = useState('');
+  const [showAccessCode, setShowAccessCode] = useState(false);
+  const [submittingCode, setSubmittingCode] = useState(false);
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const [needsSetupFallback, setNeedsSetupFallback] = useState(false);
+
+  // Change Owner Code form state (inside Settings)
+  const [currentCodeInput, setCurrentCodeInput] = useState('');
+  const [newCodeInput, setNewCodeInput] = useState('');
+  const [changingCode, setChangingCode] = useState(false);
+  const [changeCodeMsg, setChangeCodeMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Create Product Form
   const [newName, setNewName] = useState('');
@@ -106,20 +127,54 @@ export function AdminDashboard({
   const [orderActionErrors, setOrderActionErrors] = useState<Record<number, string>>({});
   const [orderFilter, setOrderFilter] = useState<'all' | 'pending' | 'confirmed' | 'rejected'>('all');
 
-  // Product list search & filter for owner
+  // Product list search, filter & inline edit
   const [productQuery, setProductQuery] = useState('');
   const [productCatFilter, setProductCatFilter] = useState('all');
+  const [editingProductId, setEditingProductId] = useState<number | null>(null);
+  const [editProdName, setEditProdName] = useState('');
+  const [editProdDescEs, setEditProdDescEs] = useState('');
+  const [editProdImageUrl, setEditProdImageUrl] = useState('');
+  const [confirmDeleteProdId, setConfirmDeleteProdId] = useState<number | null>(null);
+
+  // New Banner form
+  const [newBannerTitleEs, setNewBannerTitleEs] = useState('');
+  const [newBannerSubtitleEs, setNewBannerSubtitleEs] = useState('');
+  const [newBannerImageUrl, setNewBannerImageUrl] = useState('/src/assets/images/hero_apple_tampa_showcase_1797096905335.jpg');
+  const [newBannerPlacement, setNewBannerPlacement] = useState<'hero' | 'promo_strip'>('promo_strip');
+
+  const notifyAction = (type: 'ok' | 'err', text: string) => {
+    setActionNotice({ type, text });
+    if (type === 'ok') {
+      setTimeout(() => setActionNotice((cur) => (cur?.text === text ? null : cur)), 2800);
+    }
+  };
+
+  const callOwnerApi = async (input: string, init: RequestInit = {}): Promise<Response> => {
+    if (!ownerToken) {
+      throw new Error('Missing owner session');
+    }
+    const res = await ownerFetch(input, ownerToken, init);
+    if (res.status === 401) {
+      onOwnerLock();
+      setCodeError(
+        lang === 'es'
+          ? 'Tu sesión expiró. Ingresa nuevamente el código de propietario.'
+          : 'Your session expired. Enter your owner access code again.',
+      );
+    }
+    return res;
+  };
 
   const loadOverview = async () => {
-    if (!dbUser || dbUser.role !== 'admin') return;
+    if (!ownerToken) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await authFetch('/api/admin/overview');
-      const json = (await res.json()) as AdminOverviewData & { error?: string };
+      const res = await callOwnerApi('/api/admin/overview');
+      const json = await parseJsonSafe<AdminOverviewData>(res);
       if (!res.ok) throw new Error(json.error || 'Failed to load admin overview');
-      setData(json);
-      setSettingsForm(json.settings);
+      setData(json as AdminOverviewData);
+      if (json.settings) setSettingsForm(json.settings);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Unable to load admin console');
     } finally {
@@ -128,126 +183,241 @@ export function AdminDashboard({
   };
 
   useEffect(() => {
-    if (dbUser?.role === 'admin') {
+    if (ownerToken) {
       loadOverview();
+    } else {
+      setData(null);
     }
-  }, [dbUser]);
+  }, [ownerToken]);
 
-  const handleClaimOwner = async () => {
-    setClaiming(true);
-    setError(null);
+  const isSetupMode = !ownerCodeConfigured || needsSetupFallback;
+
+  const handleSetupOwnerCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCodeError(null);
+    const trimmed = accessCodeInput.trim();
+    if (trimmed.length < 4) {
+      setCodeError(
+        lang === 'es'
+          ? 'El código debe tener al menos 4 caracteres.'
+          : 'Access code must be at least 4 characters.',
+      );
+      return;
+    }
+    if (trimmed !== confirmCodeInput.trim()) {
+      setCodeError(
+        lang === 'es' ? 'Los códigos no coinciden.' : 'Access codes do not match.',
+      );
+      return;
+    }
+
+    setSubmittingCode(true);
     try {
-      const res = await authFetch('/api/admin/claim-owner', { method: 'POST' });
-      const json = (await res.json()) as { error?: string };
-      if (!res.ok) throw new Error(json.error || 'Claim failed');
-      onOwnerClaimed();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to claim owner role');
+      const res = await fetch(apiUrl('/api/owner/setup'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessCode: trimmed }),
+      });
+      const json = await parseJsonSafe<{ token?: string; error?: string }>(res);
+      if (!res.ok || !json.token) {
+        setCodeError(json.error || 'No se pudo guardar el código de propietario.');
+        return;
+      }
+      setAccessCodeInput('');
+      setConfirmCodeInput('');
+      setNeedsSetupFallback(false);
+      onOwnerAuthenticated(json.token);
+      onRefreshStorefront();
+    } catch {
+      setCodeError(
+        lang === 'es'
+          ? 'Error de conexión al configurar el código.'
+          : 'Network error while setting up access code.',
+      );
     } finally {
-      setClaiming(false);
+      setSubmittingCode(false);
     }
   };
 
-  if (!dbUser) {
+  const handleUnlockOwnerPanel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCodeError(null);
+    const trimmed = accessCodeInput.trim();
+    if (!trimmed) {
+      setCodeError(lang === 'es' ? 'Ingresa tu código de propietario.' : 'Enter your owner access code.');
+      return;
+    }
+
+    setSubmittingCode(true);
+    try {
+      const res = await fetch(apiUrl('/api/owner/login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessCode: trimmed }),
+      });
+      const json = await parseJsonSafe<{ token?: string; needsSetup?: boolean; error?: string }>(res);
+      if (!res.ok || !json.token) {
+        if (json.needsSetup) {
+          setNeedsSetupFallback(true);
+        }
+        setCodeError(json.error || 'Código incorrecto.');
+        return;
+      }
+      setAccessCodeInput('');
+      onOwnerAuthenticated(json.token);
+    } catch {
+      setCodeError(
+        lang === 'es'
+          ? 'No se pudo conectar con el servidor para verificar el código.'
+          : 'Could not reach server to verify access code.',
+      );
+    } finally {
+      setSubmittingCode(false);
+    }
+  };
+
+  if (!ownerToken) {
     return (
-      <div className="max-w-xl mx-auto px-4 sm:px-6 py-16">
-        <div className="liquid-glass rounded-3xl p-8 sm:p-10 text-center space-y-6">
-          <div className="w-12 h-12 rounded-2xl bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 flex items-center justify-center mx-auto">
-            <Lock className="w-6 h-6" />
-          </div>
-          <div className="space-y-2">
+      <div className="max-w-lg mx-auto px-4 sm:px-6 py-16">
+        <div className="liquid-glass rounded-3xl p-8 sm:p-10 space-y-6">
+          <div className="text-center space-y-2.5">
+            <div className="w-12 h-12 rounded-2xl bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 flex items-center justify-center mx-auto">
+              <KeyRound className="w-6 h-6" />
+            </div>
             <h1 className="font-display text-2xl font-bold text-zinc-950 dark:text-white">
-              {lang === 'es' ? 'Panel Privado del Jefe · Apple - Tampa' : 'Private Owner Console · Apple - Tampa'}
+              {isSetupMode
+                ? lang === 'es'
+                  ? 'Crear Código de Propietario'
+                  : 'Create Owner Access Code'
+                : lang === 'es'
+                  ? 'Panel Jefe · Código de Acceso'
+                  : 'Owner Console · Access Code'}
             </h1>
             <p className="text-sm text-zinc-600 dark:text-zinc-400">
-              {lang === 'es'
-                ? 'Solo el propietario autorizado puede ver compras, aceptar o rechazar pedidos de Discord, editar precios y agregar productos.'
-                : 'Only the authorized store owner can review Discord orders, edit prices, and add products.'}
+              {isSetupMode
+                ? lang === 'es'
+                  ? 'Configura tu clave secreta única para administrar productos, precios, pedidos de Discord y banners desde cualquier dominio o celular.'
+                  : 'Set your private owner code to manage products, prices, Discord orders, and banners from any domain or mobile browser.'
+                : lang === 'es'
+                  ? 'Ingresa tu código de propietario para ver compras, aprobar pedidos de Discord, editar precios y administrar la tienda.'
+                  : 'Enter your owner access code to review Discord orders, edit prices, and manage the store.'}
             </p>
           </div>
 
-          <div className="p-4 rounded-2xl liquid-glass-subtle text-left text-xs text-zinc-700 dark:text-zinc-300 space-y-2">
-            <p className="font-semibold text-zinc-950 dark:text-white">
-              {lang === 'es' ? 'Cómo entra el dueño por primera vez:' : 'How the owner signs in:'}
-            </p>
-            <ol className="list-decimal list-inside space-y-1">
-              <li>
-                {lang === 'es'
-                  ? 'Presiona "Iniciar sesión de propietario" con tu cuenta de Google.'
-                  : 'Click "Owner Sign In" with your Google account.'}
-              </li>
-              <li>
-                {!hasAdminOwner
-                  ? lang === 'es'
-                    ? 'Aún no hay dueño asignado: al entrar verás el botón "Reclamar Rol de Propietario" para quedar como jefe único.'
-                    : 'No owner is assigned yet: click "Claim Store Owner Role" to become the sole owner.'
-                  : lang === 'es'
-                    ? 'Inicia sesión con la cuenta de Google del propietario ya verificado.'
-                    : 'Sign in with the already verified owner Google account.'}
-              </li>
-              <li>
-                {lang === 'es'
-                  ? 'Accede aquí arriba desde "Panel Jefe" en cualquier momento.'
-                  : 'Return anytime from "Owner Panel" in the top bar.'}
-              </li>
-            </ol>
-          </div>
+          {codeError && (
+            <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300">
+              {codeError}
+            </div>
+          )}
 
-          <button
-            type="button"
-            onClick={() => signInWithGoogle()}
-            className="liquid-pill-btn inline-flex items-center gap-2 px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold cursor-pointer"
-          >
-            <LogIn className="w-4 h-4" />
-            <span>{lang === 'es' ? 'Iniciar sesión de propietario' : 'Owner Sign In'}</span>
-          </button>
-        </div>
-      </div>
-    );
-  }
+          {isSetupMode ? (
+            <form onSubmit={handleSetupOwnerCode} className="space-y-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+                  {lang === 'es' ? 'Nuevo código de propietario (mín. 4 caracteres)' : 'New owner code (min. 4 chars)'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showAccessCode ? 'text' : 'password'}
+                    required
+                    minLength={4}
+                    autoComplete="new-password"
+                    value={accessCodeInput}
+                    onChange={(e) => setAccessCodeInput(e.target.value)}
+                    placeholder={lang === 'es' ? 'Ej. Tampa2026!' : 'e.g. Tampa2026!'}
+                    className="w-full pl-4 pr-11 py-3 rounded-xl liquid-glass-subtle text-sm text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAccessCode((s) => !s)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                  >
+                    {showAccessCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
 
-  if (dbUser.role !== 'admin') {
-    return (
-      <div className="max-w-xl mx-auto px-4 sm:px-6 py-20">
-        <div className="liquid-glass rounded-3xl p-8 sm:p-10 text-center space-y-5">
-          <ShieldAlert className="w-10 h-10 text-amber-600 mx-auto" />
-          {!hasAdminOwner ? (
-            <>
-              <h1 className="font-display text-2xl font-bold text-zinc-950 dark:text-white">
-                {lang === 'es'
-                  ? 'Configuración Inicial del Propietario'
-                  : 'First-Run Store Owner Setup'}
-              </h1>
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                {lang === 'es'
-                  ? `Aún no existe un administrador asignado. Puedes reclamar el rol único de propietario para ${dbUser.email}. Este acceso se bloqueará automáticamente después.`
-                  : `No store owner is configured yet. You can claim the one-time owner role for ${dbUser.email}. This setup locks automatically afterward.`}
-              </p>
-              {error && <p className="text-xs text-rose-600">{error}</p>}
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+                  {lang === 'es' ? 'Confirmar código' : 'Confirm access code'}
+                </label>
+                <input
+                  type={showAccessCode ? 'text' : 'password'}
+                  required
+                  minLength={4}
+                  autoComplete="new-password"
+                  value={confirmCodeInput}
+                  onChange={(e) => setConfirmCodeInput(e.target.value)}
+                  placeholder={lang === 'es' ? 'Repite tu código secreto' : 'Repeat your secret code'}
+                  className="w-full px-4 py-3 rounded-xl liquid-glass-subtle text-sm text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                />
+              </div>
+
               <button
-                type="button"
-                disabled={claiming}
-                onClick={handleClaimOwner}
-                className="liquid-pill-btn px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold cursor-pointer"
+                type="submit"
+                disabled={submittingCode}
+                className="w-full liquid-pill-btn inline-flex items-center justify-center gap-2 px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
               >
-                {claiming
-                  ? '...'
-                  : lang === 'es'
-                    ? 'Reclamar Rol de Propietario'
-                    : 'Claim Store Owner Role'}
+                <ShieldCheck className="w-4 h-4" />
+                <span>
+                  {submittingCode
+                    ? '...'
+                    : lang === 'es'
+                      ? 'Guardar Código y Entrar'
+                      : 'Save Code & Enter'}
+                </span>
               </button>
-            </>
+            </form>
           ) : (
-            <>
-              <h1 className="font-display text-2xl font-bold text-zinc-950 dark:text-white">
-                {lang === 'es' ? 'Acceso Restringido (403)' : 'Restricted Access (403)'}
-              </h1>
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">
+            <form onSubmit={handleUnlockOwnerPanel} className="space-y-4 text-xs">
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-zinc-700 dark:text-zinc-300">
+                  {lang === 'es' ? 'Código de Propietario' : 'Owner Access Code'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showAccessCode ? 'text' : 'password'}
+                    required
+                    autoFocus
+                    autoComplete="current-password"
+                    value={accessCodeInput}
+                    onChange={(e) => setAccessCodeInput(e.target.value)}
+                    placeholder={lang === 'es' ? 'Ingresa tu código secreto...' : 'Enter your secret code...'}
+                    className="w-full pl-4 pr-11 py-3 rounded-xl liquid-glass-subtle text-sm text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAccessCode((s) => !s)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                  >
+                    {showAccessCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submittingCode}
+                className="w-full liquid-pill-btn inline-flex items-center justify-center gap-2 px-6 py-3 rounded-full bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 text-sm font-semibold disabled:opacity-50 cursor-pointer"
+              >
+                <Unlock className="w-4 h-4" />
+                <span>
+                  {submittingCode
+                    ? lang === 'es'
+                      ? 'Verificando...'
+                      : 'Verifying...'
+                    : lang === 'es'
+                      ? 'Desbloquear Panel Jefe'
+                      : 'Unlock Owner Console'}
+                </span>
+              </button>
+
+              <p className="text-[11px] text-center text-zinc-500 dark:text-zinc-400">
                 {lang === 'es'
-                  ? 'Tu cuenta está registrada como cliente. Solamente el propietario autorizado de Apple - Tampa puede acceder a este panel.'
-                  : 'Your account is registered as a customer. Only the authorized Apple - Tampa owner can access this console.'}
+                  ? 'Funciona en cualquier dominio o dispositivo móvil sin iniciar sesión con Google.'
+                  : 'Works on any domain or mobile browser without Google sign-in.'}
               </p>
-            </>
+            </form>
           )}
         </div>
       </div>
@@ -256,29 +426,37 @@ export function AdminDashboard({
 
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/admin/products', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: newName,
-        slug: newSlug || newName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        category: newCategory,
-        subCategory: newSubCategory,
-        brandOrigin: newOrigin,
-        shortDescEs: newShortDesc,
-        shortDescEn: newShortDesc,
-        descriptionEs: newShortDesc,
-        descriptionEn: newShortDesc,
-        imageUrl: newImageUrl,
-        priceConfigured: newPriceConfigured,
-        isPublished: newPublished,
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await callOwnerApi('/api/admin/products', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newName,
+          slug: newSlug || newName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          category: newCategory,
+          subCategory: newSubCategory,
+          brandOrigin: newOrigin,
+          shortDescEs: newShortDesc,
+          shortDescEn: newShortDesc,
+          descriptionEs: newShortDesc,
+          descriptionEn: newShortDesc,
+          imageUrl: newImageUrl,
+          priceConfigured: newPriceConfigured,
+          isPublished: newPublished,
+        }),
+      });
+      const json = await parseJsonSafe<{ error?: string }>(res);
+      if (!res.ok) {
+        notifyAction('err', json.error || 'No se pudo crear el producto.');
+        return;
+      }
       setNewName('');
       setNewSlug('');
       setNewShortDesc('');
+      notifyAction('ok', lang === 'es' ? 'Producto creado.' : 'Product created.');
       await loadOverview();
       onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al crear el producto.');
     }
   };
 
@@ -286,42 +464,97 @@ export function AdminDashboard({
     product: Product,
     field: 'isPublished' | 'priceConfigured' | 'isFeatured' | 'isNewRelease' | 'isBestSeller',
   ) => {
-    await authFetch(`/api/admin/products/${product.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ [field]: !product[field] }),
-    });
-    await loadOverview();
-    onRefreshStorefront();
+    try {
+      const res = await callOwnerApi(`/api/admin/products/${product.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ [field]: !product[field] }),
+      });
+      if (!res.ok) {
+        const json = await parseJsonSafe<{ error?: string }>(res);
+        notifyAction('err', json.error || 'No se pudo actualizar el producto.');
+        return;
+      }
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al actualizar el producto.');
+    }
+  };
+
+  const handleSaveProductEdit = async (productId: number) => {
+    try {
+      const res = await callOwnerApi(`/api/admin/products/${productId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editProdName.trim(),
+          shortDescEs: editProdDescEs.trim(),
+          imageUrl: editProdImageUrl.trim(),
+        }),
+      });
+      const json = await parseJsonSafe<{ error?: string }>(res);
+      if (!res.ok) {
+        notifyAction('err', json.error || 'No se pudo guardar el producto.');
+        return;
+      }
+      setEditingProductId(null);
+      notifyAction('ok', lang === 'es' ? 'Producto actualizado.' : 'Product updated.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al guardar el producto.');
+    }
   };
 
   const handleDeleteProduct = async (id: number) => {
-    await authFetch(`/api/admin/products/${id}`, { method: 'DELETE' });
-    await loadOverview();
-    onRefreshStorefront();
+    try {
+      const res = await callOwnerApi(`/api/admin/products/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo eliminar el producto.');
+        return;
+      }
+      setConfirmDeleteProdId(null);
+      notifyAction('ok', lang === 'es' ? 'Producto eliminado.' : 'Product deleted.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al eliminar el producto.');
+    }
   };
 
   const handleAddVariant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!variantProductId) return;
     const priceCents = varPriceUsd.trim() ? Math.round(Number(varPriceUsd) * 100) : null;
-    const res = await authFetch(`/api/admin/products/${variantProductId}/variants`, {
-      method: 'POST',
-      body: JSON.stringify({
-        sku: varSku,
-        colorName: varColor,
-        colorHex: varHex,
-        storage: varStorage || null,
-        chip: varChip || null,
-        ram: varRam || null,
-        priceCents,
-        stock: Number(varStock || 0),
-      }),
-    });
-    if (res.ok) {
+    if (priceCents !== null && (!Number.isFinite(priceCents) || priceCents < 0)) {
+      notifyAction('err', 'Precio inválido.');
+      return;
+    }
+    try {
+      const res = await callOwnerApi(`/api/admin/products/${variantProductId}/variants`, {
+        method: 'POST',
+        body: JSON.stringify({
+          sku: varSku,
+          colorName: varColor,
+          colorHex: varHex,
+          storage: varStorage || null,
+          chip: varChip || null,
+          ram: varRam || null,
+          priceCents,
+          stock: Number(varStock || 0),
+        }),
+      });
+      const json = await parseJsonSafe<{ error?: string }>(res);
+      if (!res.ok) {
+        notifyAction('err', json.error || 'No se pudo agregar la variante (revisa el SKU).');
+        return;
+      }
       setVarSku('');
       setVarPriceUsd('');
+      notifyAction('ok', lang === 'es' ? 'Variante agregada.' : 'Variant added.');
       await loadOverview();
       onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al agregar variante.');
     }
   };
 
@@ -329,61 +562,104 @@ export function AdminDashboard({
     variantId: number,
     patch: { priceCents?: number | null; stock?: number; discountPercentOverride?: number | null },
   ) => {
-    await authFetch(`/api/admin/variants/${variantId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
-    await loadOverview();
-    onRefreshStorefront();
+    try {
+      const res = await callOwnerApi(`/api/admin/variants/${variantId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo actualizar la variante.');
+        return;
+      }
+      notifyAction('ok', lang === 'es' ? 'Variante actualizada.' : 'Variant saved.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al actualizar variante.');
+    }
   };
 
   const handleCreatePromo = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await authFetch('/api/admin/promotions', {
-      method: 'POST',
-      body: JSON.stringify({
-        nameEs: promoNameEs,
-        nameEn: promoNameEs,
-        scope: promoScope,
-        targetValue: promoScope === 'coupon' || promoScope === 'global' ? null : promoTarget,
-        promoCode: promoScope === 'coupon' ? promoCodeInput : null,
-        discountType: promoDiscountType,
-        discountValue: Number(promoValue),
-        startsAt: promoStartsAt || null,
-        endsAt: promoEndsAt || null,
-        isActive: true,
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await callOwnerApi('/api/admin/promotions', {
+        method: 'POST',
+        body: JSON.stringify({
+          nameEs: promoNameEs,
+          nameEn: promoNameEs,
+          scope: promoScope,
+          targetValue: promoScope === 'coupon' || promoScope === 'global' ? null : promoTarget,
+          promoCode: promoScope === 'coupon' ? promoCodeInput : null,
+          discountType: promoDiscountType,
+          discountValue: Number(promoValue),
+          startsAt: promoStartsAt || null,
+          endsAt: promoEndsAt || null,
+          isActive: true,
+        }),
+      });
+      const json = await parseJsonSafe<{ error?: string }>(res);
+      if (!res.ok) {
+        notifyAction('err', json.error || 'No se pudo guardar la promoción.');
+        return;
+      }
       setPromoNameEs('');
       setPromoCodeInput('');
+      notifyAction('ok', lang === 'es' ? 'Promoción creada.' : 'Promotion saved.');
       await loadOverview();
       onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al crear promoción.');
     }
   };
 
   const handleTogglePromo = async (promo: Promotion) => {
-    await authFetch(`/api/admin/promotions/${promo.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: !promo.isActive }),
-    });
-    await loadOverview();
-    onRefreshStorefront();
+    try {
+      const res = await callOwnerApi(`/api/admin/promotions/${promo.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !promo.isActive }),
+      });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo cambiar el estado de la promoción.');
+        return;
+      }
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red.');
+    }
   };
 
   const handleUpdatePromoDiscount = async (promo: Promotion, newValue: number) => {
-    await authFetch(`/api/admin/promotions/${promo.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ discountValue: newValue }),
-    });
-    await loadOverview();
-    onRefreshStorefront();
+    if (!Number.isFinite(newValue) || newValue === promo.discountValue) return;
+    try {
+      const res = await callOwnerApi(`/api/admin/promotions/${promo.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ discountValue: newValue }),
+      });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo actualizar el descuento.');
+        return;
+      }
+      notifyAction('ok', lang === 'es' ? 'Descuento actualizado.' : 'Discount updated.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red.');
+    }
   };
 
   const handleDeletePromo = async (id: number) => {
-    await authFetch(`/api/admin/promotions/${id}`, { method: 'DELETE' });
-    await loadOverview();
-    onRefreshStorefront();
+    try {
+      const res = await callOwnerApi(`/api/admin/promotions/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo eliminar la promoción.');
+        return;
+      }
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red.');
+    }
   };
 
   const handleUpdateOrderStatus = async (
@@ -409,49 +685,89 @@ export function AdminDashboard({
       return;
     }
 
-    const res = await authFetch(`/api/admin/orders/${orderId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        status,
-        trackingNumber,
-        ...(decisionReason !== undefined ? { decisionReason: decisionReason.trim() } : {}),
-      }),
-    });
-    const json = (await res.json()) as { error?: string };
-    if (!res.ok) {
+    try {
+      const res = await callOwnerApi(`/api/admin/orders/${orderId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status,
+          trackingNumber,
+          ...(decisionReason !== undefined ? { decisionReason: decisionReason.trim() } : {}),
+        }),
+      });
+      const json = await parseJsonSafe<{ error?: string }>(res);
+      if (!res.ok) {
+        setOrderActionErrors((prev) => ({
+          ...prev,
+          [orderId]: json.error || 'Error updating order',
+        }));
+        return;
+      }
+      notifyAction('ok', lang === 'es' ? 'Pedido actualizado.' : 'Order updated.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
       setOrderActionErrors((prev) => ({
         ...prev,
-        [orderId]: json.error || 'Error updating order',
+        [orderId]: 'Error de red al actualizar el pedido.',
       }));
-      return;
     }
-    await loadOverview();
-    onRefreshStorefront();
+  };
+
+  const handleCreateBanner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await callOwnerApi('/api/admin/banners', {
+        method: 'POST',
+        body: JSON.stringify({
+          titleEs: newBannerTitleEs,
+          titleEn: newBannerTitleEs,
+          subtitleEs: newBannerSubtitleEs,
+          subtitleEn: newBannerSubtitleEs,
+          imageUrl: newBannerPlacement === 'hero' ? newBannerImageUrl : null,
+          placement: newBannerPlacement,
+          isActive: true,
+        }),
+      });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo crear el banner.');
+        return;
+      }
+      setNewBannerTitleEs('');
+      setNewBannerSubtitleEs('');
+      notifyAction('ok', lang === 'es' ? 'Banner creado.' : 'Banner created.');
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al crear banner.');
+    }
   };
 
   const handleApplySvgToHero = async (svgMarkup: string) => {
     const hero = data?.banners.find((b) => b.placement === 'hero');
-    if (hero) {
-      await authFetch(`/api/admin/banners/${hero.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ svgMarkup }),
-      });
-    } else {
-      await authFetch('/api/admin/banners', {
-        method: 'POST',
-        body: JSON.stringify({
-          titleEs: 'Apple - Tampa',
-          titleEn: 'Apple - Tampa',
-          subtitleEs: 'Boutique independiente en Tampa',
-          subtitleEn: 'Independent Boutique in Tampa',
-          ctaLabelEs: 'Explorar',
-          ctaLabelEn: 'Explore',
-          placement: 'hero',
-          svgMarkup,
-          isActive: true,
-        }),
-      });
+    const res = hero
+      ? await callOwnerApi(`/api/admin/banners/${hero.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ svgMarkup }),
+        })
+      : await callOwnerApi('/api/admin/banners', {
+          method: 'POST',
+          body: JSON.stringify({
+            titleEs: 'Apple - Tampa',
+            titleEn: 'Apple - Tampa',
+            subtitleEs: 'Boutique independiente en Tampa',
+            subtitleEn: 'Independent Boutique in Tampa',
+            ctaLabelEs: 'Explorar',
+            ctaLabelEn: 'Explore',
+            placement: 'hero',
+            svgMarkup,
+            isActive: true,
+          }),
+        });
+    if (!res.ok) {
+      notifyAction('err', 'No se pudo publicar el SVG en el banner.');
+      return;
     }
+    notifyAction('ok', lang === 'es' ? 'Banner Hero actualizado.' : 'Hero banner updated.');
     await loadOverview();
     onRefreshStorefront();
   };
@@ -459,16 +775,60 @@ export function AdminDashboard({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSettingsSaved(false);
-    const res = await authFetch('/api/admin/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(settingsForm),
-    });
-    if (res.ok) {
+    try {
+      const res = await callOwnerApi('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(settingsForm),
+      });
+      if (!res.ok) {
+        notifyAction('err', 'No se pudo guardar la configuración.');
+        return;
+      }
       setSettingsSaved(true);
       setTimeout(() => setSettingsSaved(false), 2500);
+      await loadOverview();
+      onRefreshStorefront();
+    } catch {
+      notifyAction('err', 'Error de red al guardar la configuración.');
     }
-    await loadOverview();
-    onRefreshStorefront();
+  };
+
+  const handleChangeOwnerCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangeCodeMsg(null);
+    if (newCodeInput.trim().length < 4) {
+      setChangeCodeMsg({
+        type: 'err',
+        text: lang === 'es' ? 'El nuevo código debe tener al menos 4 caracteres.' : 'New code must be at least 4 characters.',
+      });
+      return;
+    }
+    setChangingCode(true);
+    try {
+      const res = await callOwnerApi('/api/owner/change-code', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentCode: currentCodeInput.trim(),
+          newCode: newCodeInput.trim(),
+        }),
+      });
+      const json = await parseJsonSafe<{ token?: string; error?: string }>(res);
+      if (!res.ok) {
+        setChangeCodeMsg({ type: 'err', text: json.error || 'No se pudo cambiar el código.' });
+        return;
+      }
+      if (json.token) onOwnerAuthenticated(json.token);
+      setCurrentCodeInput('');
+      setNewCodeInput('');
+      setChangeCodeMsg({
+        type: 'ok',
+        text: lang === 'es' ? 'Código de propietario actualizado.' : 'Owner access code updated.',
+      });
+    } catch {
+      setChangeCodeMsg({ type: 'err', text: 'Error de red al cambiar el código.' });
+    } finally {
+      setChangingCode(false);
+    }
   };
 
   return (
@@ -476,12 +836,20 @@ export function AdminDashboard({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <p className="text-xs font-semibold text-sky-700 dark:text-sky-400">
-            {dbUser.email} · {lang === 'es' ? 'Propietario Verificado' : 'Verified Owner'}
+            {lang === 'es' ? 'Sesión protegida por Código de Propietario' : 'Protected by Owner Access Code'}
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-zinc-950 dark:text-white">
             {lang === 'es' ? 'Panel Administrativo Apple - Tampa' : 'Apple - Tampa Admin Console'}
           </h1>
         </div>
+        <button
+          type="button"
+          onClick={onOwnerLock}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl liquid-glass-subtle text-xs font-semibold text-zinc-700 dark:text-zinc-200 self-start sm:self-auto cursor-pointer"
+        >
+          <Lock className="w-3.5 h-3.5" />
+          <span>{lang === 'es' ? 'Bloquear Panel' : 'Lock Console'}</span>
+        </button>
       </div>
 
       {/* Admin Navigation Tabs */}
@@ -517,6 +885,24 @@ export function AdminDashboard({
           </button>
         ))}
       </div>
+
+      {actionNotice && (
+        <div
+          className={`p-3.5 rounded-2xl text-xs font-medium border ${
+            actionNotice.type === 'ok'
+              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          {actionNotice.text}
+        </div>
+      )}
+
+      {error && (
+        <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300">
+          {error}
+        </div>
+      )}
 
       {loading && !data && (
         <div className="liquid-glass rounded-2xl p-10 text-center text-sm text-zinc-500">Loading...</div>
@@ -772,20 +1158,109 @@ export function AdminDashboard({
                     </button>
                     <button
                       type="button"
+                      onClick={() => handleToggleProductField(p, 'isFeatured')}
+                      className={`px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                        p.isFeatured
+                          ? 'bg-indigo-600 text-white'
+                          : 'liquid-glass-subtle text-zinc-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      {lang === 'es' ? 'Destacado' : 'Featured'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (editingProductId === p.id) {
+                          setEditingProductId(null);
+                        } else {
+                          setEditingProductId(p.id);
+                          setEditProdName(p.name);
+                          setEditProdDescEs(p.shortDescEs);
+                          setEditProdImageUrl(p.imageUrl);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg liquid-glass-subtle font-semibold cursor-pointer"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                      <span>{lang === 'es' ? 'Editar' : 'Edit'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setVariantProductId(variantProductId === p.id ? null : p.id)}
                       className="px-3 py-1.5 rounded-lg liquid-glass-subtle font-semibold cursor-pointer"
                     >
                       + Variante
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteProduct(p.id)}
-                      className="p-1.5 text-zinc-400 hover:text-rose-600 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {confirmDeleteProdId === p.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProduct(p.id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer"
+                        >
+                          {lang === 'es' ? 'Confirmar' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteProdId(null)}
+                          className="px-2 py-1.5 rounded-lg liquid-glass-subtle font-semibold cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteProdId(p.id)}
+                        className="p-1.5 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </div>
+
+                {editingProductId === p.id && (
+                  <div className="p-4 rounded-xl liquid-glass-subtle grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <input
+                      type="text"
+                      value={editProdName}
+                      onChange={(e) => setEditProdName(e.target.value)}
+                      placeholder={lang === 'es' ? 'Nombre del producto' : 'Product name'}
+                      className="px-3 py-2 rounded-lg bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white"
+                    />
+                    <input
+                      type="text"
+                      value={editProdImageUrl}
+                      onChange={(e) => setEditProdImageUrl(e.target.value)}
+                      placeholder="URL de imagen"
+                      className="px-3 py-2 rounded-lg bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white"
+                    />
+                    <input
+                      type="text"
+                      value={editProdDescEs}
+                      onChange={(e) => setEditProdDescEs(e.target.value)}
+                      placeholder={lang === 'es' ? 'Descripción corta' : 'Short description'}
+                      className="sm:col-span-2 px-3 py-2 rounded-lg bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white"
+                    />
+                    <div className="sm:col-span-2 flex items-center gap-2 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setEditingProductId(null)}
+                        className="px-3 py-1.5 rounded-lg liquid-glass-subtle font-semibold cursor-pointer"
+                      >
+                        {lang === 'es' ? 'Cancelar' : 'Cancel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveProductEdit(p.id)}
+                        className="px-4 py-1.5 rounded-lg bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 font-semibold cursor-pointer"
+                      >
+                        {lang === 'es' ? 'Guardar cambios' : 'Save changes'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {variantProductId === p.id && (
                   <form
@@ -887,9 +1362,10 @@ export function AdminDashboard({
                               defaultValue={v.priceCents !== null ? Math.round(v.priceCents / 100) : ''}
                               onBlur={(e) => {
                                 const val = e.target.value.trim();
-                                handleUpdateVariantInline(v.id, {
-                                  priceCents: val === '' ? null : Math.round(Number(val) * 100),
-                                });
+                                const nextCents = val === '' ? null : Math.round(Number(val) * 100);
+                                if (nextCents !== null && !Number.isFinite(nextCents)) return;
+                                if (nextCents === v.priceCents) return;
+                                handleUpdateVariantInline(v.id, { priceCents: nextCents });
                               }}
                               className="w-24 px-2 py-1 rounded bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white font-mono-tabular"
                             />
@@ -903,9 +1379,10 @@ export function AdminDashboard({
                               placeholder="-"
                               onBlur={(e) => {
                                 const val = e.target.value.trim();
-                                handleUpdateVariantInline(v.id, {
-                                  discountPercentOverride: val === '' ? null : Number(val),
-                                });
+                                const nextDisc = val === '' ? null : Number(val);
+                                if (nextDisc !== null && !Number.isFinite(nextDisc)) return;
+                                if (nextDisc === v.discountPercentOverride) return;
+                                handleUpdateVariantInline(v.id, { discountPercentOverride: nextDisc });
                               }}
                               className="w-16 px-2 py-1 rounded bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white font-mono-tabular"
                             />
@@ -915,9 +1392,11 @@ export function AdminDashboard({
                               type="number"
                               min={0}
                               defaultValue={v.stock}
-                              onBlur={(e) =>
-                                handleUpdateVariantInline(v.id, { stock: Number(e.target.value) })
-                              }
+                              onBlur={(e) => {
+                                const nextStock = Number(e.target.value);
+                                if (!Number.isFinite(nextStock) || nextStock === v.stock) return;
+                                handleUpdateVariantInline(v.id, { stock: Math.max(0, nextStock) });
+                              }}
                               className="w-16 px-2 py-1 rounded bg-black/5 dark:bg-white/10 text-zinc-950 dark:text-white font-mono-tabular"
                             />
                           </td>
@@ -1287,7 +1766,63 @@ export function AdminDashboard({
       {/* TAB 5: BANNERS & NANO BANANA 3 SVG STUDIO */}
       {data && tab === 'banners' && (
         <div className="space-y-6">
-          <LayeredSvgStudio lang={lang} onApplyToHeroBanner={handleApplySvgToHero} />
+          <LayeredSvgStudio
+            lang={lang}
+            ownerToken={ownerToken}
+            onApplyToHeroBanner={handleApplySvgToHero}
+          />
+
+          <form onSubmit={handleCreateBanner} className="liquid-glass rounded-3xl p-6 space-y-4 text-xs">
+            <h3 className="font-display text-base font-bold text-zinc-950 dark:text-white">
+              {lang === 'es' ? 'Agregar Nuevo Banner' : 'Add New Banner'}
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                required
+                value={newBannerTitleEs}
+                onChange={(e) => setNewBannerTitleEs(e.target.value)}
+                placeholder={lang === 'es' ? 'Título del banner' : 'Banner title'}
+                className="px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white placeholder:text-zinc-400"
+              />
+              <select
+                value={newBannerPlacement}
+                onChange={(e) => setNewBannerPlacement(e.target.value as 'hero' | 'promo_strip')}
+                className="px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white"
+              >
+                <option value="promo_strip" className="bg-white text-zinc-950 dark:bg-zinc-900 dark:text-white">
+                  Franja Superior (promo_strip)
+                </option>
+                <option value="hero" className="bg-white text-zinc-950 dark:bg-zinc-900 dark:text-white">
+                  Banner Principal (hero)
+                </option>
+              </select>
+              <input
+                type="text"
+                required
+                value={newBannerSubtitleEs}
+                onChange={(e) => setNewBannerSubtitleEs(e.target.value)}
+                placeholder={lang === 'es' ? 'Subtítulo o mensaje promocional' : 'Subtitle or promo copy'}
+                className="sm:col-span-2 px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white placeholder:text-zinc-400"
+              />
+              {newBannerPlacement === 'hero' && (
+                <input
+                  type="text"
+                  value={newBannerImageUrl}
+                  onChange={(e) => setNewBannerImageUrl(e.target.value)}
+                  placeholder="URL de imagen hero"
+                  className="sm:col-span-2 px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                />
+              )}
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{lang === 'es' ? 'Crear Banner' : 'Create Banner'}</span>
+            </button>
+          </form>
 
           <div className="space-y-3">
             {data.banners.map((b) => (
@@ -1301,7 +1836,7 @@ export function AdminDashboard({
                       <button
                         type="button"
                         onClick={async () => {
-                          await authFetch(`/api/admin/banners/${b.id}`, {
+                          await callOwnerApi(`/api/admin/banners/${b.id}`, {
                             method: 'PATCH',
                             body: JSON.stringify({ svgMarkup: null }),
                           });
@@ -1316,7 +1851,7 @@ export function AdminDashboard({
                     <button
                       type="button"
                       onClick={async () => {
-                        await authFetch(`/api/admin/banners/${b.id}`, {
+                        await callOwnerApi(`/api/admin/banners/${b.id}`, {
                           method: 'PATCH',
                           body: JSON.stringify({ isActive: !b.isActive }),
                         });
@@ -1329,6 +1864,17 @@ export function AdminDashboard({
                     >
                       {b.isActive ? 'Activo' : 'Oculto'}
                     </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await callOwnerApi(`/api/admin/banners/${b.id}`, { method: 'DELETE' });
+                        await loadOverview();
+                        onRefreshStorefront();
+                      }}
+                      className="p-1.5 text-zinc-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1336,7 +1882,8 @@ export function AdminDashboard({
                     type="text"
                     defaultValue={b.titleEs}
                     onBlur={async (e) => {
-                      await authFetch(`/api/admin/banners/${b.id}`, {
+                      if (e.target.value === b.titleEs) return;
+                      await callOwnerApi(`/api/admin/banners/${b.id}`, {
                         method: 'PATCH',
                         body: JSON.stringify({ titleEs: e.target.value }),
                       });
@@ -1348,7 +1895,8 @@ export function AdminDashboard({
                     type="text"
                     defaultValue={b.subtitleEs}
                     onBlur={async (e) => {
-                      await authFetch(`/api/admin/banners/${b.id}`, {
+                      if (e.target.value === b.subtitleEs) return;
+                      await callOwnerApi(`/api/admin/banners/${b.id}`, {
                         method: 'PATCH',
                         body: JSON.stringify({ subtitleEs: e.target.value }),
                       });
@@ -1365,6 +1913,7 @@ export function AdminDashboard({
 
       {/* TAB 6: STORE SETTINGS */}
       {data && tab === 'settings' && (
+        <>
         <form onSubmit={handleSaveSettings} className="liquid-glass rounded-3xl p-6 space-y-5 max-w-3xl text-xs">
           <h2 className="font-display text-base font-bold text-zinc-950 dark:text-white">
             {lang === 'es' ? 'Tienda Tampa, Discord del Propietario y Tarifas por Moneda' : 'Tampa Store, Owner Discord & Currency Rules'}
@@ -1451,6 +2000,67 @@ export function AdminDashboard({
             )}
           </div>
         </form>
+
+        <div className="liquid-glass rounded-3xl p-6 space-y-4 max-w-3xl text-xs mt-6">
+          <h3 className="font-display text-base font-bold text-zinc-950 dark:text-white flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-sky-600" />
+            <span>{lang === 'es' ? 'Seguridad · Código de Propietario' : 'Security · Owner Access Code'}</span>
+          </h3>
+          {ownerCodeEnvManaged ? (
+            <p className="text-zinc-600 dark:text-zinc-300">
+              {lang === 'es'
+                ? 'El código está controlado por el secreto OWNER_ACCESS_CODE en la configuración del servidor.'
+                : 'The access code is managed via the server-side OWNER_ACCESS_CODE environment secret.'}
+            </p>
+          ) : (
+            <form onSubmit={handleChangeOwnerCode} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  type="password"
+                  required
+                  value={currentCodeInput}
+                  onChange={(e) => setCurrentCodeInput(e.target.value)}
+                  placeholder={lang === 'es' ? 'Código actual' : 'Current code'}
+                  className="px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={4}
+                  value={newCodeInput}
+                  onChange={(e) => setNewCodeInput(e.target.value)}
+                  placeholder={lang === 'es' ? 'Nuevo código (mín. 4 caracteres)' : 'New code (min. 4 chars)'}
+                  className="px-3.5 py-2.5 rounded-xl liquid-glass-subtle text-zinc-950 dark:text-white placeholder:text-zinc-400"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={changingCode}
+                  className="px-4 py-2 rounded-xl bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 font-semibold cursor-pointer"
+                >
+                  {changingCode
+                    ? '...'
+                    : lang === 'es'
+                      ? 'Actualizar Código'
+                      : 'Update Access Code'}
+                </button>
+                {changeCodeMsg && (
+                  <span
+                    className={
+                      changeCodeMsg.type === 'ok'
+                        ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                        : 'text-rose-600 dark:text-rose-400 font-semibold'
+                    }
+                  >
+                    {changeCodeMsg.text}
+                  </span>
+                )}
+              </div>
+            </form>
+          )}
+        </div>
+        </>
       )}
     </div>
   );
