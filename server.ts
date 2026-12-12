@@ -4,7 +4,6 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { GoogleGenAI, ImageTask, ThinkingLevel } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
   addresses,
@@ -1463,6 +1462,14 @@ app.post('/api/admin/generate-layered-svg', requireOwner, async (req, res) => {
   }
 });
 
+// ======================== API 404 FALLBACK ========================
+
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: `Ruta API no encontrada (${req.method} ${req.originalUrl}).`,
+  });
+});
+
 // ======================== VITE / STATIC SERVING ========================
 
 const PORT = Number(process.env['PORT'] || 3000);
@@ -1470,6 +1477,7 @@ const isProduction = process.env['NODE_ENV'] === 'production';
 
 async function startServer() {
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

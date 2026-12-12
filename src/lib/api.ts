@@ -10,10 +10,16 @@ export async function parseJsonSafe<T>(res: Response): Promise<T & { error?: str
   try {
     return JSON.parse(text) as T & { error?: string };
   } catch {
+    if (res.status === 404) {
+      return {
+        error:
+          'Error 404: No hay servidor backend activo en este dominio. Si publicaste en otro dominio, despliega la app completa (Node.js) o vuelve a publicar desde AI Studio.',
+      } as T & { error?: string };
+    }
     return {
       error: res.ok
-        ? 'Invalid server response format'
-        : `Server error (${res.status}). Check that the backend API is running on this domain.`,
+        ? 'Formato de respuesta inválido del servidor.'
+        : `Error del servidor (${res.status}). Verifica que el servidor backend esté activo en este dominio.`,
     } as T & { error?: string };
   }
 }
