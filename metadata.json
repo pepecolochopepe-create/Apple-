@@ -1,0 +1,6 @@
+{
+  "name": "APPLE - Ç TAMPA",
+  "description": "Tienda independiente premium especializada en todo el ecosistema Apple en Tampa, Florida.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
