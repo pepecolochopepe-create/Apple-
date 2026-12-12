@@ -63,6 +63,7 @@ export const storeSettings = pgTable('store_settings', {
   independentNoticeEs: text('independent_notice_es').notNull(),
   independentNoticeEn: text('independent_notice_en').notNull(),
   ownerPasscodeHash: text('owner_passcode_hash'),
+  ownerSessionSecret: text('owner_session_secret'),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 

@@ -33,7 +33,7 @@ const __dirname = path.dirname(__filename);
 
 function sanitizeSettings(s: typeof storeSettings.$inferSelect | undefined) {
   if (!s) return undefined;
-  const { ownerPasscodeHash: _omit, ...safe } = s;
+  const { ownerPasscodeHash: _omitHash, ownerSessionSecret: _omitSecret, ...safe } = s;
   return safe;
 }
 
@@ -57,6 +57,7 @@ function isAllowedCorsOrigin(origin: string, hostHeader?: string): boolean {
     if (
       parsed.protocol === 'https:' &&
       (/^([a-z0-9-]+\.)*run\.app$/i.test(parsed.hostname) ||
+        /^([a-z0-9-]+\.)*vercel\.app$/i.test(parsed.hostname) ||
         /^([a-z0-9-]+\.)*aistudio\.google\.com$/i.test(parsed.hostname))
     ) {
       return true;
@@ -647,7 +648,7 @@ app.post('/api/owner/setup', async (req, res) => {
       return;
     }
 
-    const session = issueOwnerToken();
+    const session = await issueOwnerToken();
     res.status(201).json({
       ...session,
       ownerCodeConfigured: true,
@@ -705,7 +706,7 @@ app.post('/api/owner/login', async (req, res) => {
     }
 
     ownerLoginAttempts.delete(ip);
-    const session = issueOwnerToken();
+    const session = await issueOwnerToken();
     res.json({
       ...session,
       ownerCodeConfigured: true,
@@ -748,7 +749,7 @@ app.post('/api/owner/change-code', requireOwner, async (req, res) => {
       .set({ ownerPasscodeHash: newHash, updatedAt: new Date() })
       .where(eq(storeSettings.id, settings.id));
 
-    const session = issueOwnerToken();
+    const session = await issueOwnerToken();
     res.json({ ok: true, ...session });
   } catch (error) {
     console.error('Owner code change failed:', error);
@@ -1496,4 +1497,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env['VERCEL']) {
+  startServer();
+}
+
+export default app;

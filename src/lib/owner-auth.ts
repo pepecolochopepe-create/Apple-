@@ -1,11 +1,41 @@
 import crypto from 'crypto';
+import { eq } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { storeSettings } from '../db/schema.ts';
 
 const OWNER_TOKEN_PREFIX = 'owner.';
 const OWNER_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-// Use env signing key if provided, otherwise ephemeral per-process CSPRNG key
-const SESSION_SIGNING_KEY =
-  process.env['OWNER_SESSION_SECRET']?.trim() || crypto.randomBytes(32).toString('hex');
+// Ephemeral fallback if DB isn't initialized yet; overridden by OWNER_SESSION_SECRET or DB secret
+const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32).toString('hex');
+let cachedDbSigningKey: string | null = null;
+
+export async function getOwnerSigningSecret(): Promise<string> {
+  const envSecret = process.env['OWNER_SESSION_SECRET']?.trim();
+  if (envSecret) return envSecret;
+  if (cachedDbSigningKey) return cachedDbSigningKey;
+
+  try {
+    const [settings] = await db.select().from(storeSettings).limit(1);
+    if (settings) {
+      if (settings.ownerSessionSecret) {
+        cachedDbSigningKey = settings.ownerSessionSecret;
+        return cachedDbSigningKey;
+      }
+      const generated = crypto.randomBytes(32).toString('hex');
+      await db
+        .update(storeSettings)
+        .set({ ownerSessionSecret: generated })
+        .where(eq(storeSettings.id, settings.id));
+      const [reloaded] = await db.select().from(storeSettings).limit(1);
+      cachedDbSigningKey = reloaded?.ownerSessionSecret || generated;
+      return cachedDbSigningKey;
+    }
+  } catch {
+    // Fallback to process-local CSPRNG if DB is unreachable
+  }
+  return EPHEMERAL_FALLBACK_KEY;
+}
 
 export function hashOwnerPasscode(passcode: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -38,7 +68,8 @@ interface OwnerTokenPayload {
   nonce: string;
 }
 
-export function issueOwnerToken(): { token: string; expiresAt: number } {
+export async function issueOwnerToken(): Promise<{ token: string; expiresAt: number }> {
+  const signingKey = await getOwnerSigningSecret();
   const now = Date.now();
   const payload: OwnerTokenPayload = {
     role: 'owner',
@@ -47,7 +78,7 @@ export function issueOwnerToken(): { token: string; expiresAt: number } {
     nonce: crypto.randomBytes(8).toString('hex'),
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', signingKey).update(encoded).digest('base64url');
   return {
     token: `${OWNER_TOKEN_PREFIX}${encoded}.${sig}`,
     expiresAt: payload.exp,
@@ -58,7 +89,7 @@ export function isOwnerBearerToken(token: string): boolean {
   return token.startsWith(OWNER_TOKEN_PREFIX);
 }
 
-export function verifyOwnerToken(token: string): boolean {
+export async function verifyOwnerToken(token: string): Promise<boolean> {
   if (!isOwnerBearerToken(token)) return false;
   const raw = token.slice(OWNER_TOKEN_PREFIX.length);
   const dotIdx = raw.indexOf('.');
@@ -68,8 +99,9 @@ export function verifyOwnerToken(token: string): boolean {
   const sig = raw.slice(dotIdx + 1);
   if (!encoded || !sig) return false;
 
+  const signingKey = await getOwnerSigningSecret();
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .createHmac('sha256', signingKey)
     .update(encoded)
     .digest('base64url');
 

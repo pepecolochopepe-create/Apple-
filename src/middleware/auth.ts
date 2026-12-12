@@ -71,7 +71,7 @@ export const optionalAuth = async (
     return;
   }
   if (isOwnerBearerToken(token)) {
-    if (verifyOwnerToken(token)) {
+    if (await verifyOwnerToken(token)) {
       req.isOwner = true;
     }
     next();
@@ -117,11 +117,11 @@ export const requireAuth = async (
   }
 };
 
-export const requireOwner = (
+export const requireOwner = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-): void => {
+): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Código de propietario requerido.' });
@@ -129,7 +129,7 @@ export const requireOwner = (
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!verifyOwnerToken(token)) {
+  if (!(await verifyOwnerToken(token))) {
     res.status(401).json({ error: 'Sesión de propietario expirada o inválida.' });
     return;
   }

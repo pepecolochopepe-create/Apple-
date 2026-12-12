@@ -1,7 +1,8 @@
-import { count } from 'drizzle-orm';
+import { count, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   banners,
+  orderItems,
   products,
   productVariants,
   promotions,
@@ -16,7 +17,220 @@ const IMG_IPAD_AUDIO = '/src/assets/images/cat_ipad_airpods_1797096905453.jpg';
 const IMG_WATCH = '/src/assets/images/cat_watch_ultra_1797096906283.jpg';
 const IMG_VISION = '/src/assets/images/cat_vision_spatial_1797096905809.jpg';
 
+const DDL_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id serial PRIMARY KEY,
+    uid text NOT NULL UNIQUE,
+    email text NOT NULL,
+    display_name text,
+    phone text,
+    role text NOT NULL DEFAULT 'customer',
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS addresses (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label text NOT NULL,
+    full_name text NOT NULL,
+    phone text NOT NULL,
+    line1 text NOT NULL,
+    line2 text,
+    city text NOT NULL,
+    state text NOT NULL DEFAULT 'FL',
+    postal_code text NOT NULL,
+    country text NOT NULL DEFAULT 'US',
+    is_default boolean NOT NULL DEFAULT false,
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS store_settings (
+    id serial PRIMARY KEY,
+    store_name text NOT NULL DEFAULT 'Apple - Tampa',
+    tagline_es text NOT NULL,
+    tagline_en text NOT NULL,
+    address text NOT NULL,
+    city_state_zip text NOT NULL,
+    phone text NOT NULL,
+    email text NOT NULL,
+    owner_discord text NOT NULL DEFAULT 'pepitoelmascapodwtodoelmunicipi',
+    currency_rules jsonb NOT NULL DEFAULT '{"USD":{"labelEs":"Equivalente exacto en USD","labelEn":"Exact USD Equivalent","multiplier":1}}'::jsonb,
+    hours_es text NOT NULL,
+    hours_en text NOT NULL,
+    florida_tax_rate double precision NOT NULL DEFAULT 0.075,
+    standard_shipping_cents integer NOT NULL DEFAULT 1500,
+    express_shipping_cents integer NOT NULL DEFAULT 3500,
+    free_shipping_threshold_cents integer NOT NULL DEFAULT 50000,
+    independent_notice_es text NOT NULL,
+    independent_notice_en text NOT NULL,
+    owner_passcode_hash text,
+    owner_session_secret text,
+    updated_at timestamp DEFAULT now()
+  )`,
+  `ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS owner_passcode_hash text`,
+  `ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS owner_session_secret text`,
+  `CREATE TABLE IF NOT EXISTS banners (
+    id serial PRIMARY KEY,
+    title_es text NOT NULL,
+    title_en text NOT NULL,
+    subtitle_es text NOT NULL,
+    subtitle_en text NOT NULL,
+    cta_label_es text NOT NULL,
+    cta_label_en text NOT NULL,
+    target_category text,
+    image_url text,
+    svg_markup text,
+    placement text NOT NULL DEFAULT 'hero',
+    is_active boolean NOT NULL DEFAULT true,
+    sort_order integer NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS products (
+    id serial PRIMARY KEY,
+    slug text NOT NULL UNIQUE,
+    name text NOT NULL,
+    category text NOT NULL,
+    sub_category text NOT NULL,
+    brand_origin text NOT NULL DEFAULT 'Apple Original',
+    short_desc_es text NOT NULL,
+    short_desc_en text NOT NULL,
+    description_es text NOT NULL,
+    description_en text NOT NULL,
+    features_es jsonb NOT NULL DEFAULT '[]'::jsonb,
+    features_en jsonb NOT NULL DEFAULT '[]'::jsonb,
+    specs jsonb NOT NULL DEFAULT '{}'::jsonb,
+    compatible_slugs jsonb NOT NULL DEFAULT '[]'::jsonb,
+    warranty_es text NOT NULL,
+    warranty_en text NOT NULL,
+    image_url text NOT NULL,
+    gallery_urls jsonb NOT NULL DEFAULT '[]'::jsonb,
+    is_featured boolean NOT NULL DEFAULT false,
+    is_new_release boolean NOT NULL DEFAULT false,
+    is_best_seller boolean NOT NULL DEFAULT false,
+    is_published boolean NOT NULL DEFAULT true,
+    price_configured boolean NOT NULL DEFAULT true,
+    sales_count integer NOT NULL DEFAULT 0,
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS product_variants (
+    id serial PRIMARY KEY,
+    product_id integer NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    sku text NOT NULL UNIQUE,
+    color_name text NOT NULL,
+    color_hex text NOT NULL,
+    storage text,
+    chip text,
+    ram text,
+    display_size text,
+    material text,
+    connectivity text,
+    band text,
+    price_cents integer,
+    compare_at_cents integer,
+    discount_percent_override integer,
+    stock integer NOT NULL DEFAULT 0,
+    image_url text,
+    is_active boolean NOT NULL DEFAULT true
+  )`,
+  `CREATE TABLE IF NOT EXISTS promotions (
+    id serial PRIMARY KEY,
+    name_es text NOT NULL,
+    name_en text NOT NULL,
+    scope text NOT NULL,
+    target_value text,
+    promo_code text,
+    discount_type text NOT NULL DEFAULT 'percent',
+    discount_value integer NOT NULL,
+    min_order_cents integer NOT NULL DEFAULT 0,
+    starts_at timestamp,
+    ends_at timestamp,
+    is_active boolean NOT NULL DEFAULT true,
+    priority integer NOT NULL DEFAULT 10,
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS favorites (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    product_id integer NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS cart_items (
+    id serial PRIMARY KEY,
+    user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    product_id integer NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    variant_id integer NOT NULL REFERENCES product_variants(id) ON DELETE CASCADE,
+    quantity integer NOT NULL DEFAULT 1,
+    updated_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id serial PRIMARY KEY,
+    order_number text NOT NULL UNIQUE,
+    user_id integer REFERENCES users(id),
+    customer_email text NOT NULL,
+    customer_name text NOT NULL,
+    customer_phone text NOT NULL DEFAULT '',
+    discord_username text NOT NULL DEFAULT '',
+    payment_currency text NOT NULL DEFAULT 'USD',
+    discord_amount_cents integer NOT NULL DEFAULT 0,
+    shipping_method text NOT NULL,
+    shipping_address jsonb NOT NULL,
+    billing_address jsonb NOT NULL,
+    payment_method text NOT NULL DEFAULT 'discord',
+    payment_status text NOT NULL DEFAULT 'pending_discord',
+    stripe_payment_intent_id text,
+    promo_code_applied text,
+    subtotal_cents integer NOT NULL,
+    discount_cents integer NOT NULL DEFAULT 0,
+    shipping_cents integer NOT NULL DEFAULT 0,
+    tax_cents integer NOT NULL DEFAULT 0,
+    total_cents integer NOT NULL,
+    status text NOT NULL DEFAULT 'pending',
+    decision_reason text,
+    tracking_number text,
+    notes text,
+    created_at timestamp DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_items (
+    id serial PRIMARY KEY,
+    order_id integer NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id integer NOT NULL REFERENCES products(id),
+    variant_id integer NOT NULL REFERENCES product_variants(id),
+    product_name text NOT NULL,
+    variant_label text NOT NULL,
+    sku text NOT NULL,
+    unit_original_cents integer NOT NULL,
+    unit_final_cents integer NOT NULL,
+    discount_percent integer NOT NULL DEFAULT 0,
+    quantity integer NOT NULL,
+    line_total_cents integer NOT NULL
+  )`,
+];
+
+async function ensureSchemaTables(): Promise<void> {
+  try {
+    await db
+      .select({
+        id: storeSettings.id,
+        ownerPasscodeHash: storeSettings.ownerPasscodeHash,
+        ownerSessionSecret: storeSettings.ownerSessionSecret,
+      })
+      .from(storeSettings)
+      .limit(1);
+    await db.select({ id: orderItems.id }).from(orderItems).limit(1);
+    return;
+  } catch (err: unknown) {
+    const pgCode =
+      (err as { code?: string; cause?: { code?: string } })?.code ||
+      (err as { cause?: { code?: string } })?.cause?.code;
+    if (pgCode !== '42P01' && pgCode !== '42703') {
+      throw err;
+    }
+  }
+
+  for (const statement of DDL_STATEMENTS) {
+    await db.execute(sql.raw(statement));
+  }
+}
+
 export async function ensureDatabaseSeeded(): Promise<void> {
+  await ensureSchemaTables();
   const [{ value: settingsCount }] = await db.select({ value: count() }).from(storeSettings);
   if (settingsCount === 0) {
     await db.insert(storeSettings).values({
